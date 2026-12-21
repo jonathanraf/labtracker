@@ -99,9 +99,9 @@ def search_patients(cfg: ODConfig, term: str, limit: int = 20) -> list[dict]:
     if t.isdigit():
         where = f"PatNum = {int(t)} OR ChartNumber = '{int(t)}'"
     else:
-        where = (f"LName LIKE '{like}' COLLATE NOCASE "
-                 f"OR FName LIKE '{like}' COLLATE NOCASE "
-                 f"OR ChartNumber LIKE '{like}' COLLATE NOCASE")
+        where = (f"LName LIKE '{like}' "
+                 f"OR FName LIKE '{like}' "
+                 f"OR ChartNumber LIKE '{like}'")
     sql = (f"SELECT PatNum, LName, FName, ChartNumber, Birthdate "
            f"FROM patient WHERE {where} "
            f"ORDER BY LName, FName LIMIT {int(limit)}")
