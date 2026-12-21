@@ -59,10 +59,10 @@ PYTHON_EMBED_URL = (
     f"/python-{PYTHON_VERSION}-embed-amd64.zip"
 )
 # Paste in the printed SHA-256 after first successful download.
-PYTHON_EMBED_SHA256 = ""
+PYTHON_EMBED_SHA256 = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"
 
 NSSM_URL = "https://nssm.cc/release/nssm-2.24.zip"
-NSSM_SHA256 = ""
+NSSM_SHA256 = "727d1e42275c605e0f04aba98095c38a8e1e46def453cdffce42869428aa6743"
 
 
 def read_version() -> str:
@@ -90,7 +90,11 @@ def fetch(url: str, dest: Path, expected_sha: str, label: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     print(f"[fetch] {label}: {url}")
     tmp = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(url) as resp, tmp.open("wb") as f:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "labtracker-installer-build/1.0"},
+    )
+    with urllib.request.urlopen(req) as resp, tmp.open("wb") as f:
         shutil.copyfileobj(resp, f)
     tmp.rename(dest)
 
