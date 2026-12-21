@@ -196,6 +196,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ConfigPath, ConfigDir: string;
+  Lines: TArrayOfString;
 begin
   if CurStep = ssInstall then
   begin
@@ -208,7 +209,9 @@ begin
     ForceDirectories(ConfigDir);
     if not FileExists(ConfigPath) then
     begin
-      SaveStringToUTF8File(ConfigPath, BuildConfigToml(), False);
+      SetArrayLength(Lines, 1);
+      Lines[0] := BuildConfigToml();
+      SaveStringsToUTF8FileWithoutBOM(ConfigPath, Lines, False);
     end;
     RegisterLabTrackerService;
   end;
