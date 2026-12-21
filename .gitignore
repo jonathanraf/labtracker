@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Per-install data — must never leave the office PC.
+data/
+*.db
+*.db-shm
+*.db-wal
+secrets.json
+google_service_account.json
+
+# Restart marker written by the updater; recreated on each self-restart.
+.restart-pending
+
+# Local config overrides (prod uses config.toml, dev uses config.dev.toml; both are tracked,
+# but local tweaks go in a .local.toml).
+*.local.toml

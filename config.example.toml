@@ -1,0 +1,38 @@
+# Production config. Copy to config.toml on the dedicated PC, then edit.
+# Keys are NOT stored here in production; use `labtracker set-secret` (DPAPI) once that's wired.
+
+data_dir = "C:/ProgramData/LabTracker"
+dev_mode = false
+
+# Cap on lab turnaround. A case's real due date is min(today + this, the patient's next
+# scheduled OD appointment). If they have no upcoming appointment, the cap stands.
+due_cap_days = 14
+
+[web]
+host = "0.0.0.0"
+port = 8766
+# Lock this to the workstation subnet, or to individual IPs. Everyone else gets 403.
+allowed_clients = ["192.168.1.0/24"]
+allow_plaintext_lan = false
+# From `labtracker make-cert`:
+tls_cert = "C:/ProgramData/LabTracker/tls/cert.pem"
+tls_key  = "C:/ProgramData/LabTracker/tls/key.pem"
+
+[opendental]
+base_url = "https://api.opendental.com/api/v1"
+# Prefer sharing with bookapp so there's one place to rotate keys:
+config_ini_path = "G:/My Drive/odreports/config.ini"
+
+[sync]
+enabled = true
+poll_interval_minutes = 15
+lookback_days = 30
+
+[sync.categories]
+crowns          = true
+bridges         = true
+dentures        = true
+partials        = true
+occlusal_guards = true
+stents          = true
+retainers       = true

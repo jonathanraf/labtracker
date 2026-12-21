@@ -1,0 +1,46 @@
+# Dev config for working on this machine. Not safe for production:
+#   - plain http on 127.0.0.1 only
+#   - no DPAPI; keys may sit here or in env vars
+#   - allowed_clients limited to loopback
+# Copy to config.toml and switch to the prod shape (TLS + IP allowlist) before deploying.
+
+data_dir = "./data"
+dev_mode = true
+
+# Cap on lab turnaround. A case's real due date is min(today + this, the patient's next
+# scheduled OD appointment). If they have no upcoming appointment, the cap stands.
+due_cap_days = 14
+
+[web]
+host = "127.0.0.1"
+port = 8766
+allowed_clients = ["127.0.0.1"]
+allow_plaintext_lan = false
+
+[opendental]
+base_url = "https://api.opendental.com/api/v1"
+# Fill these in to hit the real API. Leave empty to run offline (patient lookup degrades to
+# "type the PatNum yourself"). You can also set LAB_OD_DEVELOPER_KEY / LAB_OD_CUSTOMER_KEY.
+developer_key = ""
+customer_key  = ""
+# Or share with bookapp:
+# config_ini_path = "G:/My Drive/odreports/config.ini"
+
+[sync]
+# When enabled + OD keys are set, the server polls Open Dental for newly-Completed procedures
+# whose ADA code belongs to a category you've turned on below. Each new procedure becomes a
+# lab case at "Impression" status. Already-seen ProcNums are skipped.
+enabled = true
+poll_interval_minutes = 15
+lookback_days = 30       # first run only; caps how far back to look for already-Complete procs
+
+[sync.categories]
+# Fixed prosthodontics
+crowns          = true
+bridges         = true
+# Removable
+dentures        = true
+partials        = true
+occlusal_guards = true
+stents          = true
+retainers       = true
