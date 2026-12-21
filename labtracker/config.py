@@ -172,12 +172,21 @@ def load(path: Path) -> Config:
         config_ini_path=o.get("config_ini_path"),
     )
     s = data.get("sync", {})
-    sync = SyncConfig(
-        enabled=bool(s.get("enabled", False)),
-        poll_interval_minutes=int(s.get("poll_interval_minutes", 15)),
-        lookback_days=int(s.get("lookback_days", 30)),
-        categories=dict(s.get("categories", {})),
-    )
+    # When the TOML has no [sync] section at all, fall through to the
+    # SyncConfig dataclass defaults (on, every category) — otherwise every
+    # key here would clobber them with `.get(..., False/{})`. Explicit keys
+    # inside a present [sync] block still win over the defaults.
+    if s:
+        _defaults = SyncConfig()
+        sync = SyncConfig(
+            enabled=bool(s.get("enabled", _defaults.enabled)),
+            poll_interval_minutes=int(s.get("poll_interval_minutes",
+                                           _defaults.poll_interval_minutes)),
+            lookback_days=int(s.get("lookback_days", _defaults.lookback_days)),
+            categories=dict(s.get("categories", _defaults.categories)),
+        )
+    else:
+        sync = SyncConfig()
     google = GoogleConfig()
     u = data.get("updater", {})
     updater = UpdaterConfig(
