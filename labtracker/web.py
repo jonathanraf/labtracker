@@ -419,8 +419,10 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                         update_info=updater.status(),
                         flash=flash, error=error, test_result=test_result)
 
-        def _render_setup(self, **kwargs):
-            self._send_html(templates.setup_page(**self._setup_context(**kwargs)))
+        def _render_setup(self, *, update_preview=None, **kwargs):
+            ctx = self._setup_context(**kwargs)
+            ctx["update_preview"] = update_preview
+            self._send_html(templates.setup_page(**ctx))
 
         def _save_setup(self, form: dict):
             section = form.get("section", "")
