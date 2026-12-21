@@ -43,7 +43,7 @@ admin clicks **Apply** when they're ready. A rollback is a `git reset --hard <sh
 ```powershell
 cd D:\LabTracker
 git init
-git remote add origin https://github.com/you/LabTracker.git  # or your own repo URL
+git remote add origin https://github.com/jonathanraf/labtracker.git
 git fetch origin
 git checkout -t origin/main
 ```
