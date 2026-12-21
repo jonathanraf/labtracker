@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS od_users (
     is_hidden         INTEGER NOT NULL DEFAULT 0,
     last_refreshed_at TEXT NOT NULL
 );
+
+-- Extra OD ProcNums that belong to the same LabTracker case (e.g., the
+-- individual units of a bridge). The case's own cases.proc_num is the
+-- "primary" ProcNum; this table lists the rest, so the sync's dup check
+-- recognizes them on re-pulls and won't resurrect them as new cases.
+CREATE TABLE IF NOT EXISTS case_proc_links (
+    proc_num INTEGER PRIMARY KEY,
+    case_id  INTEGER NOT NULL,
+    FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE CASCADE
+);
 """
 
 
@@ -186,7 +196,11 @@ def create_case(
 
 
 def case_exists_for_proc(conn: sqlite3.Connection, proc_num: int) -> bool:
-    row = conn.execute("SELECT 1 FROM cases WHERE proc_num = ?", (int(proc_num),)).fetchone()
+    row = conn.execute(
+        "SELECT 1 FROM cases WHERE proc_num = ? "
+        "UNION ALL SELECT 1 FROM case_proc_links WHERE proc_num = ?",
+        (int(proc_num), int(proc_num)),
+    ).fetchone()
     return row is not None
 
 
@@ -280,6 +294,27 @@ def update_case(
                 (case_id, now, by_ws, user_num, user_name, note or default_note),
             )
     return changed
+
+
+def link_proc_nums(conn: sqlite3.Connection, case_id: int, proc_nums: list[int]) -> int:
+    """Mark these ProcNums as belonging to `case_id` so the sync's dup check
+    recognizes them on re-pulls. Returns # rows inserted (duplicates ignored)."""
+    n = 0
+    with tx(conn):
+        for pn in proc_nums:
+            try:
+                pn = int(pn)
+            except (TypeError, ValueError):
+                continue
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO case_proc_links (proc_num, case_id) VALUES (?, ?)",
+                    (pn, int(case_id)),
+                )
+                n += 1
+            except sqlite3.IntegrityError:
+                pass
+    return n
 
 
 def refresh_od_users(conn: sqlite3.Connection, users: list[dict]) -> int:

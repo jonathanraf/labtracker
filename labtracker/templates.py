@@ -535,8 +535,11 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all"):
         first_style = f"border-left-color:{style['br']}"
         last_style = f"border-right-color:{style['br']}"
         late_cls = " row-late" if late else ""
+        cid = int(c["case_id"])
         rows.append(
-            f'<tr class="row{late_cls}" style="{row_style}">'
+            f'<tr class="row{late_cls}" data-href="/cases/{cid}" '
+            f'onclick="location.href=this.dataset.href" '
+            f'style="cursor:pointer;{row_style}">'
             f'<td style="{first_style}"><div style="font-weight:500">'
             f'{_e(c["patient_name"])}{cat_tag}{src_html}{sent_html}</div>'
             f'<div style="font-size:11px;opacity:.7">Chart {_e(c["chart_num"] or "—")}</div></td>'
@@ -544,7 +547,7 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all"):
             f'<td><span class="status-chip"><span class="sd" style="background:{status_color}"></span>'
             f'{_e(c["status"])}</span></td>'
             f'<td>{due_html}</td>'
-            f'<td style="{last_style}"><a href="/cases/{int(c["case_id"])}" '
+            f'<td style="{last_style}"><a href="/cases/{cid}" '
             f'style="color:{style["ink"]};text-decoration:underline">Open</a></td></tr>'
         )
     flash_html = f'<div class="flash ok">{_e(flash)}</div>' if flash else ""

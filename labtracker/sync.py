@@ -121,6 +121,10 @@ def poll_once(cfg: Config, conn: sqlite3.Connection, conn_lock: threading.Lock) 
     created = skipped_dup = skipped_unmapped = 0
     newest_ts = cursor
 
+    # Collect per-row shape (category, patient, tooth info) up front, so we can
+    # group multi-unit cases (a 3-unit bridge is three procedurelog rows for the
+    # same patient on the same date) into one LabTracker case.
+    prepared = []
     for r in rows:
         try:
             proc_num = int(r["ProcNum"])
@@ -136,32 +140,80 @@ def poll_once(cfg: Config, conn: sqlite3.Connection, conn_lock: threading.Lock) 
             skipped_unmapped += 1
             continue
 
-        with conn_lock:
-            if store.case_exists_for_proc(conn, proc_num):
-                skipped_dup += 1
-                continue
+        prepared.append({
+            "proc_num": proc_num,
+            "pat_num":  int(r["PatNum"]),
+            "proc_date": (r.get("ProcDate") or "")[:10],
+            "code": code,
+            "desc": (r.get("AbbrDesc") or r.get("Descript") or "").strip(),
+            "tooth_num": (r.get("ToothNum") or "").strip(),
+            "tooth_range": (r.get("ToothRange") or "").strip(),
+            "category": category,
+        })
 
-        pat_num = int(r["PatNum"])
+    # Categories whose units get merged into one case per (PatNum, ProcDate).
+    # Bridges: a 3-unit bridge is two abutment crowns + one pontic; crowns of
+    # a bridge use D6750-series codes which fall in the "bridges" category,
+    # not the "crowns" category, so grouping by category is safe.
+    MERGEABLE_CATEGORIES = {"bridges"}
+
+    # Build groups: key = (pat_num, proc_date, category_key); value = list of prepared rows
+    # ordered by ProcNum (so the smallest ProcNum becomes the representative).
+    groups: dict = {}
+    singletons = []
+    for p in prepared:
+        if p["category"].key in MERGEABLE_CATEGORIES:
+            key = (p["pat_num"], p["proc_date"], p["category"].key)
+            groups.setdefault(key, []).append(p)
+        else:
+            singletons.append(p)
+    for g in groups.values():
+        g.sort(key=lambda x: x["proc_num"])
+
+    def _tooth_label(items: list[dict], category) -> str:
+        if category.key in {"occlusal_guards", "retainers", "stents", "dentures"}:
+            # Full-arch — pick first non-empty arch hint.
+            for it in items:
+                arch = cat.arch_from_od(it["tooth_num"], it["tooth_range"])
+                if arch: return arch
+            return category.restoration
+        teeth = sorted({int(it["tooth_num"]) for it in items if it["tooth_num"].isdigit()})
+        if not teeth:
+            return category.restoration
+        if len(teeth) == 1:
+            return f"#{teeth[0]}"
+        # Contiguous → range form, else comma list.
+        if teeth == list(range(teeth[0], teeth[-1] + 1)):
+            return f"#{teeth[0]}-#{teeth[-1]}"
+        return ", ".join(f"#{t}" for t in teeth)
+
+    def _create_from(items: list[dict]) -> None:
+        nonlocal created, skipped_dup
+        head = items[0]
+        category = head["category"]
+        pat_num = head["pat_num"]
+        proc_nums = [it["proc_num"] for it in items]
+        # If any ProcNum in the group is already tracked, skip the whole group — a
+        # later poll will backfill once OD moves the DateTStamp again.
+        with conn_lock:
+            if any(store.case_exists_for_proc(conn, pn) for pn in proc_nums):
+                skipped_dup += 1
+                return
+
         pat = pat_lookup.get(pat_num, {})
         name = (f"{pat.get('FName', '').strip()} {pat.get('LName', '').strip()}").strip() \
                or f"PatNum {pat_num}"
         chart = (pat.get("ChartNumber") or "").strip() or None
-        tooth_num = (r.get("ToothNum") or "").strip()
-        tooth_range = (r.get("ToothRange") or "").strip()
-        # Full-arch appliances (occlusal guards, retainers, stents, dentures) are tracked by
-        # arch, not tooth number. For those we pull Upper/Lower from the OD procedure directly.
-        if category.key in {"occlusal_guards", "retainers", "stents", "dentures"}:
-            arch = cat.arch_from_od(tooth_num, tooth_range)
-            tooth_or_arch = arch or (f"#{tooth_num}" if tooth_num else category.restoration)
-        else:
-            tooth_or_arch = f"#{tooth_num}" if tooth_num else category.restoration
-        desc = (r.get("AbbrDesc") or r.get("Descript") or "").strip()
+        tooth_or_arch = _tooth_label(items, category)
+        codes = sorted({it["code"] for it in items})
+        code_label = "+".join(codes)
+        desc = head["desc"]
         due = _due_date(cfg.due_cap_days, next_apts.get(pat_num))
         apt_note = f" · tied to appt {next_apts[pat_num]}" if next_apts.get(pat_num) == due else ""
-
+        unit_note = f" ({len(items)} units: {code_label})" if len(items) > 1 else ""
         try:
             with conn_lock:
-                store.create_case(
+                cid = store.create_case(
                     conn,
                     pat_num=pat_num,
                     patient_name=name,
@@ -174,17 +226,26 @@ def poll_once(cfg: Config, conn: sqlite3.Connection, conn_lock: threading.Lock) 
                     shade=None,
                     due_date=due,
                     status="Impression",
-                    notes=f"Auto-created from OD procedure {code} ({category.label}){apt_note}.",
+                    notes=(f"Auto-created from OD procedure {code_label} "
+                           f"({category.label}){unit_note}{apt_note}."),
                     by_ws="od_sync",
-                    procedure_code=code,
+                    procedure_code=code_label,
                     procedure_desc=desc,
-                    proc_num=proc_num,
+                    proc_num=head["proc_num"],
                     source="od_sync",
                 )
+                # Link every non-primary ProcNum so re-pulls skip them.
+                extras = [it["proc_num"] for it in items[1:]]
+                if extras:
+                    store.link_proc_nums(conn, cid, extras)
                 created += 1
         except sqlite3.IntegrityError:
-            # Unique index race — someone else just inserted this ProcNum.
             skipped_dup += 1
+
+    for p in singletons:
+        _create_from([p])
+    for items in groups.values():
+        _create_from(items)
 
     with conn_lock:
         store.set_sync_state(conn, LAST_SEEN_KEY, newest_ts)
