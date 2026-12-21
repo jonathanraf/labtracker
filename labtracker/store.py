@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS sync_state (
     key         TEXT PRIMARY KEY,
     value       TEXT
 );
+
+CREATE TABLE IF NOT EXISTS od_users (
+    user_num          INTEGER PRIMARY KEY,
+    user_name         TEXT NOT NULL,
+    fname             TEXT,
+    lname             TEXT,
+    display_name      TEXT NOT NULL,
+    is_hidden         INTEGER NOT NULL DEFAULT 0,
+    last_refreshed_at TEXT NOT NULL
+);
 """
 
 
@@ -65,6 +75,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("category_key",    "ALTER TABLE cases ADD COLUMN category_key TEXT"),
     ):
         if name not in cols:
+            conn.execute(ddl)
+
+    event_cols = {r["name"] for r in conn.execute("PRAGMA table_info(case_events)")}
+    for name, ddl in (
+        ("user_num",  "ALTER TABLE case_events ADD COLUMN user_num INTEGER"),
+        ("user_name", "ALTER TABLE case_events ADD COLUMN user_name TEXT"),
+    ):
+        if name not in event_cols:
             conn.execute(ddl)
     # Unique index on proc_num (where present) prevents duplicate auto-creates.
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_cases_procnum "
@@ -133,6 +151,8 @@ def create_case(
     source: str = "manual",
     material_detail: str | None = None,
     category_key: str | None = None,
+    user_num: int | None = None,
+    user_name: str | None = None,
 ) -> int:
     if status not in STATUSES:
         raise ValueError(f"unknown status: {status!r}")
@@ -151,15 +171,16 @@ def create_case(
              procedure_code, procedure_desc, proc_num,
              restoration, material, material_detail, category_key,
              shade, due_date, status,
-             now, by_ws, notes, source),
+             now, user_name or by_ws, notes, source),
         )
         case_id = int(cur.lastrowid)
         proc_note = f" · {procedure_code}" if procedure_code else ""
         src_note = f" (from Open Dental)" if source == "od_sync" else ""
         conn.execute(
-            "INSERT INTO case_events (case_id, kind, status_to, at, by_ws, note) "
-            "VALUES (?, 'created', ?, ?, ?, ?)",
-            (case_id, status, now, by_ws, f"Case created · {status}{proc_note}{src_note}"),
+            "INSERT INTO case_events (case_id, kind, status_to, at, by_ws, user_num, "
+            "user_name, note) VALUES (?, 'created', ?, ?, ?, ?, ?, ?)",
+            (case_id, status, now, by_ws, user_num, user_name,
+             f"Case created · {status}{proc_note}{src_note}"),
         )
     return case_id
 
@@ -189,6 +210,8 @@ def update_case(
     *,
     by_ws: str | None,
     note: str | None = None,
+    user_num: int | None = None,
+    user_name: str | None = None,
     **fields,
 ) -> list[str]:
     """Apply `fields` to a case; writes a case_events row naming what changed.
@@ -243,19 +266,72 @@ def update_case(
         if status_change:
             old_s, new_s = status_change
             conn.execute(
-                "INSERT INTO case_events (case_id, kind, status_from, status_to, at, by_ws, note) "
-                "VALUES (?, 'status', ?, ?, ?, ?, ?)",
-                (case_id, old_s, new_s, now, by_ws, f"{old_s} → {new_s} (manual)"),
+                "INSERT INTO case_events (case_id, kind, status_from, status_to, at, by_ws, "
+                "user_num, user_name, note) VALUES (?, 'status', ?, ?, ?, ?, ?, ?, ?)",
+                (case_id, old_s, new_s, now, by_ws, user_num, user_name,
+                 f"{old_s} → {new_s} (manual)"),
             )
         other = [c for c in changed if c != "status"]
         if other:
             default_note = "Edited: " + ", ".join(other)
             conn.execute(
-                "INSERT INTO case_events (case_id, kind, at, by_ws, note) "
-                "VALUES (?, 'edit', ?, ?, ?)",
-                (case_id, now, by_ws, note or default_note),
+                "INSERT INTO case_events (case_id, kind, at, by_ws, user_num, user_name, note) "
+                "VALUES (?, 'edit', ?, ?, ?, ?, ?)",
+                (case_id, now, by_ws, user_num, user_name, note or default_note),
             )
     return changed
+
+
+def refresh_od_users(conn: sqlite3.Connection, users: list[dict]) -> int:
+    """Upsert the OD user list into od_users. `users` rows must have UserNum,
+    UserName, FName, LName (and optionally IsHidden). Returns # rows kept."""
+    now = _now()
+    kept = 0
+    with tx(conn):
+        for u in users:
+            try:
+                user_num = int(u.get("UserNum"))
+            except (TypeError, ValueError):
+                continue
+            user_name = (u.get("UserName") or "").strip()
+            fname = (u.get("FName") or "").strip() or None
+            lname = (u.get("LName") or "").strip() or None
+            if fname or lname:
+                display = f"{fname or ''} {lname or ''}".strip()
+            else:
+                display = user_name or f"User {user_num}"
+            is_hidden = 1 if str(u.get("IsHidden", "0")) in ("1", "true", "True") else 0
+            conn.execute(
+                "INSERT INTO od_users (user_num, user_name, fname, lname, display_name, "
+                "is_hidden, last_refreshed_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_num) DO UPDATE SET "
+                "  user_name = excluded.user_name, fname = excluded.fname, "
+                "  lname = excluded.lname, display_name = excluded.display_name, "
+                "  is_hidden = excluded.is_hidden, last_refreshed_at = excluded.last_refreshed_at",
+                (user_num, user_name or display, fname, lname, display, is_hidden, now),
+            )
+            kept += 1
+    return kept
+
+
+def list_od_users_cached(conn: sqlite3.Connection, *, include_hidden: bool = False
+                         ) -> list[sqlite3.Row]:
+    sql = "SELECT * FROM od_users"
+    if not include_hidden:
+        sql += " WHERE is_hidden = 0"
+    sql += " ORDER BY display_name"
+    return list(conn.execute(sql))
+
+
+def get_od_user(conn: sqlite3.Connection, user_num: int) -> sqlite3.Row | None:
+    row = conn.execute("SELECT * FROM od_users WHERE user_num = ?",
+                       (int(user_num),)).fetchone()
+    return row
+
+
+def od_users_last_refresh(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("SELECT MAX(last_refreshed_at) AS m FROM od_users").fetchone()
+    return row["m"] if row and row["m"] else None
 
 
 def get_sync_state(conn: sqlite3.Connection, key: str) -> str | None:
@@ -280,7 +356,8 @@ def list_events(conn: sqlite3.Connection, case_id: int) -> list[sqlite3.Row]:
     ))
 
 
-def advance_status(conn: sqlite3.Connection, case_id: int, by_ws: str | None) -> str:
+def advance_status(conn: sqlite3.Connection, case_id: int, by_ws: str | None,
+                   *, user_num: int | None = None, user_name: str | None = None) -> str:
     row = get_case(conn, case_id)
     if row is None:
         raise ValueError(f"no such case: {case_id}")
@@ -296,9 +373,10 @@ def advance_status(conn: sqlite3.Connection, case_id: int, by_ws: str | None) ->
             (new_status, delivered_at, case_id),
         )
         conn.execute(
-            "INSERT INTO case_events (case_id, kind, status_from, status_to, at, by_ws, note) "
-            "VALUES (?, 'status', ?, ?, ?, ?, ?)",
-            (case_id, row["status"], new_status, now, by_ws, f"{row['status']} → {new_status}"),
+            "INSERT INTO case_events (case_id, kind, status_from, status_to, at, by_ws, "
+            "user_num, user_name, note) VALUES (?, 'status', ?, ?, ?, ?, ?, ?, ?)",
+            (case_id, row["status"], new_status, now, by_ws, user_num, user_name,
+             f"{row['status']} → {new_status}"),
         )
     return new_status
 

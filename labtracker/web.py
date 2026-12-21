@@ -6,17 +6,22 @@ import os
 import socket
 import threading
 import urllib.parse
+from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import json as _json
 
-from . import secrets_store, store, sync as sync_mod, templates, updater
+from . import audit, secrets_store, store, sync as sync_mod, templates, updater
 from .config import Config, STATUSES
 from .opendental_client import (
     ODError, get_patient, get_patient_procedures, get_next_appointment,
-    search_patients, PROC_STATUS,
+    list_od_users, search_patients, PROC_STATUS,
 )
 from .procedure_catalog import RESTORATION_TO_CATEGORY
+
+
+USER_COOKIE = "lt_user_num"
+USER_COOKIE_MAX_AGE = 60 * 60 * 24  # 24 hours
 
 
 def _in_allowed(addr: str, allowed: list[str]) -> bool:
@@ -112,14 +117,129 @@ def _handler_cls(cfg: Config, conn, conn_lock):
         def _setup_needed(self) -> bool:
             return not self._has_od()
 
+        # --- Cookies ---
+        def _get_cookie(self, name: str) -> str | None:
+            raw = self.headers.get("Cookie")
+            if not raw:
+                return None
+            jar = SimpleCookie()
+            try:
+                jar.load(raw)
+            except Exception:
+                return None
+            m = jar.get(name)
+            return m.value if m else None
+
+        def _set_cookie(self, name: str, value: str, max_age: int = USER_COOKIE_MAX_AGE):
+            self.send_header(
+                "Set-Cookie",
+                f"{name}={value}; Max-Age={max_age}; Path=/; SameSite=Strict; HttpOnly",
+            )
+
+        def _clear_cookie(self, name: str):
+            self.send_header("Set-Cookie", f"{name}=; Max-Age=0; Path=/; SameSite=Strict")
+
+        # --- Current user from cookie ---
+        def _current_user(self) -> dict | None:
+            """Return {user_num, user_name, display_name} or None."""
+            raw = self._get_cookie(USER_COOKIE)
+            if not raw:
+                return None
+            try:
+                un = int(raw)
+            except (TypeError, ValueError):
+                return None
+            with conn_lock:
+                row = store.get_od_user(conn, un)
+            if row is None:
+                return None
+            return {
+                "user_num":     row["user_num"],
+                "user_name":    row["user_name"],
+                "display_name": row["display_name"],
+            }
+
+        def _apply_user_to_templates(self):
+            """Must be called once per request before any render. Sets the
+            thread-local used by templates.layout() for the top-right chip."""
+            templates.set_current_user(self._current_user(), self.path)
+
+        def _require_user(self) -> bool:
+            """For write routes: if there's no signed-in user, redirect to
+            /users/pick?next=<current_url> and return False. Caller returns
+            without doing further work."""
+            if self._current_user() is not None:
+                return True
+            nxt = urllib.parse.quote(self.path)
+            self._redirect(f"/users/pick?next={nxt}")
+            return False
+
+        def _audit(self, event_type: str, *,
+                   case_id=None, patient=None,
+                   from_status=None, to_status=None, details=None):
+            """Append one row to the audit log. Must not swallow errors —
+            callers decide what to do on failure, but normally the calling
+            write-route lets the exception propagate so the UI shows a 500
+            and nothing in LabTracker changes without a matching audit row."""
+            user = self._current_user() or {}
+            return audit.record(
+                cfg.data_dir,
+                user_num=user.get("user_num"),
+                user_name=user.get("display_name"),
+                source_ip=self._client_ip(),
+                event_type=event_type,
+                case_id=case_id,
+                patient=patient,
+                from_status=from_status,
+                to_status=to_status,
+                details=details,
+            )
+
+        def _refresh_od_users_if_stale(self, *, max_age_hours: int = 24) -> bool:
+            """Pull the OD user list into od_users if the cache is empty or
+            older than max_age_hours. Returns True when a refresh ran."""
+            with conn_lock:
+                last = store.od_users_last_refresh(conn)
+            if last:
+                try:
+                    last_dt = dt.datetime.fromisoformat(last.replace("Z", "+00:00"))
+                except ValueError:
+                    last_dt = None
+                if last_dt is not None:
+                    now = dt.datetime.now(dt.timezone.utc)
+                    if (now - last_dt).total_seconds() < max_age_hours * 3600:
+                        return False
+            if not self._has_od():
+                return False
+            try:
+                users = list_od_users(cfg.opendental)
+            except Exception:
+                return False
+            with conn_lock:
+                store.refresh_od_users(conn, users)
+            return True
+
         # --- GET routing ---
         def do_GET(self):
             if not self._check_access():
                 return
+            self._apply_user_to_templates()
             u = urllib.parse.urlparse(self.path)
             path = u.path.rstrip("/") or "/"
             q = urllib.parse.parse_qs(u.query)
             try:
+                if path == "/users/pick":
+                    self._render_user_picker(next_url=q.get("next", ["/"])[0]); return
+                if path == "/audit":
+                    self._render_audit(
+                        month=q.get("month", [None])[0],
+                        user_num=q.get("user_num", [None])[0],
+                        case_id=q.get("case_id", [None])[0],
+                        event_type=q.get("event_type", [None])[0],
+                        flash=q.get("flash", [None])[0],
+                    ); return
+                if path == "/audit/download":
+                    self._download_audit(month=q.get("month", [None])[0]); return
                 if path == "/":
                     self._redirect("/calendar"); return
                 if path == "/calendar":
@@ -167,28 +287,70 @@ def _handler_cls(cfg: Config, conn, conn_lock):
         def do_POST(self):
             if not self._check_access():
                 return
+            self._apply_user_to_templates()
             u = urllib.parse.urlparse(self.path)
             path = u.path.rstrip("/") or "/"
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length else b""
             try:
+                # --- Picker (always unauthenticated) ---
+                if path == "/users/pick":
+                    self._save_user_picker(_parse_form(body)); return
+                if path == "/audit/verify":
+                    if not self._require_user(): return
+                    self._verify_audit_chain(_parse_form(body)); return
+
+                # --- Write routes: require a signed-in user. ---
                 if path == "/cases":
+                    if not self._require_user(): return
                     self._create_case(_parse_form(body)); return
                 if path.startswith("/cases/") and path.endswith("/advance"):
+                    if not self._require_user(): return
                     cid = int(path.split("/")[2])
+                    user = self._current_user() or {}
                     with conn_lock:
-                        new = store.advance_status(conn, cid, self._ws())
+                        row = store.get_case(conn, cid)
+                        new = store.advance_status(
+                            conn, cid, self._ws(),
+                            user_num=user.get("user_num"),
+                            user_name=user.get("display_name"),
+                        )
+                    self._audit(
+                        "status_change", case_id=cid,
+                        patient=(row["patient_name"] if row else None),
+                        from_status=(row["status"] if row else None),
+                        to_status=new,
+                        details={"via": "advance"},
+                    )
                     self._redirect(f"/cases/{cid}?flash=Moved+to+{urllib.parse.quote(new)}"); return
                 if path.startswith("/cases/") and path.endswith("/delete"):
+                    if not self._require_user(): return
                     cid = int(path.split("/")[2])
                     with conn_lock:
+                        row = store.get_case(conn, cid)
                         store.delete_case(conn, cid)
+                    self._audit(
+                        "case_delete", case_id=cid,
+                        patient=(row["patient_name"] if row else None),
+                        details={"was_status": row["status"] if row else None},
+                    )
                     self._redirect("/calendar?view=list"); return
                 if path.startswith("/cases/") and path.endswith("/edit"):
+                    if not self._require_user(): return
                     cid = int(path.split("/")[2])
                     self._save_edit(cid, _parse_form(body)); return
                 if path == "/sync/run":
+                    if not self._require_user(): return
                     r = sync_mod.poll_once(cfg, conn, conn_lock)
+                    self._audit(
+                        "od_sync",
+                        details={
+                            "scanned": r.scanned, "created": r.created,
+                            "skipped_dup": r.skipped_dup,
+                            "skipped_unmapped": r.skipped_unmapped,
+                            "error": r.error or "",
+                        },
+                    )
                     msg = (f"error: {r.error}" if r.error
                            else f"scanned {r.scanned}, created {r.created}, "
                                 f"dup {r.skipped_dup}, unmapped {r.skipped_unmapped}")
@@ -200,8 +362,12 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                 if path == "/setup/check-update":
                     self._check_update(); return
                 if path == "/setup/apply-update":
+                    if not self._require_user(): return
+                    self._audit("update_apply", details={"via": "/setup/apply-update"})
                     self._apply_update(); return
                 if path == "/setup/restart":
+                    if not self._require_user(): return
+                    self._audit("service_restart", details={"via": "/setup/restart"})
                     self._do_restart(); return
                 self.send_error(404)
             except Exception as e:
@@ -297,6 +463,7 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                 proc_num = int(proc_num_raw) if proc_num_raw else None
             except ValueError:
                 proc_num = None
+            user = self._current_user() or {}
             with conn_lock:
                 cid = store.create_case(
                     conn,
@@ -316,7 +483,18 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                     procedure_code=form.get("procedure_code") or None,
                     procedure_desc=form.get("procedure_desc") or None,
                     proc_num=proc_num,
+                    user_num=user.get("user_num"),
+                    user_name=user.get("display_name"),
                 )
+            self._audit(
+                "case_create", case_id=cid, patient=name,
+                to_status=status,
+                details={
+                    "restoration": rest, "tooth": tooth,
+                    "material": form.get("material") or "",
+                    "pat_num": pat_num,
+                },
+            )
             self._redirect(f"/cases/{cid}?flash=Case+created")
 
         # --- Edit ---
@@ -363,11 +541,26 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                 notes=(form.get("notes") or "").strip() or None,
                 status=status,
             )
+            user = self._current_user() or {}
             try:
                 with conn_lock:
-                    changed = store.update_case(conn, case_id, by_ws=self._ws(), **fields)
+                    changed = store.update_case(
+                        conn, case_id, by_ws=self._ws(),
+                        user_num=user.get("user_num"),
+                        user_name=user.get("display_name"),
+                        **fields,
+                    )
             except ValueError as e:
                 self._render_edit(case_id, error=str(e), form=form); return
+            if changed:
+                status_from = row["status"] if "status" in changed else None
+                status_to = fields["status"] if "status" in changed else None
+                self._audit(
+                    "case_edit", case_id=case_id,
+                    patient=row["patient_name"],
+                    from_status=status_from, to_status=status_to,
+                    details={"changed": changed},
+                )
             msg = "Case+updated" if changed else "No+changes"
             self._redirect(f"/cases/{case_id}?flash={msg}")
 
@@ -625,6 +818,113 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                     "Desc": (r.get("AbbrDesc") or r.get("Descript") or "").strip(),
                 })
             self._send_json({"ok": True, "rows": out})
+
+        # --- User picker ---
+        def _render_user_picker(self, *, next_url: str = "/", error: str | None = None,
+                                  flash: str | None = None):
+            if self._has_od():
+                self._refresh_od_users_if_stale()
+            with conn_lock:
+                users = store.list_od_users_cached(conn)
+            current = self._current_user()
+            user_dicts = [
+                {"user_num": r["user_num"], "user_name": r["user_name"],
+                 "display_name": r["display_name"]}
+                for r in users
+            ]
+            self._send_html(templates.users_pick(
+                user_dicts, next_url=next_url or "/", error=error,
+                current_user_num=(current or {}).get("user_num"),
+            ))
+
+        def _save_user_picker(self, form: dict):
+            next_url = form.get("next") or "/"
+            # Keep the redirect on-site: only allow same-origin paths.
+            if not next_url.startswith("/"):
+                next_url = "/"
+            raw = (form.get("user_num") or "").strip()
+            try:
+                user_num = int(raw)
+            except ValueError:
+                return self._render_user_picker(next_url=next_url,
+                                                 error="Pick a user from the list.")
+            with conn_lock:
+                row = store.get_od_user(conn, user_num)
+            if row is None:
+                return self._render_user_picker(next_url=next_url,
+                                                 error="That user no longer exists.")
+            # Audit the sign-in BEFORE setting the cookie so the row is recorded
+            # under the newly picked user.
+            prev = self._current_user()
+            evt = "sign_switch" if prev and prev.get("user_num") != user_num else "sign_in"
+            try:
+                audit.record(
+                    cfg.data_dir,
+                    user_num=user_num, user_name=row["display_name"],
+                    source_ip=self._client_ip(),
+                    event_type=evt,
+                    details={
+                        "previous_user_num": (prev or {}).get("user_num"),
+                        "workstation": self._ws(),
+                    },
+                )
+            except Exception as e:
+                return self._render_user_picker(
+                    next_url=next_url,
+                    error=f"Could not write audit log: {e}. Sign-in refused.",
+                )
+            self.send_response(303)
+            self.send_header("Location", next_url)
+            self._set_cookie(USER_COOKIE, str(user_num))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        # --- Audit log view ---
+        def _render_audit(self, *, month=None, user_num=None, case_id=None,
+                           event_type=None, flash=None):
+            months = audit.available_months(cfg.data_dir)
+            selected = month or (months[0] if months else dt.datetime.now(dt.timezone.utc)
+                                                            .strftime("%Y-%m"))
+            rows = audit.read(
+                cfg.data_dir, month_key=selected, limit=500,
+                user_num=(user_num or None), case_id=(case_id or None),
+                event_type=(event_type or None),
+            )
+            self._send_html(templates.audit_view(
+                rows, months=months, selected_month=selected,
+                filters={"user_num": user_num or "", "case_id": case_id or "",
+                         "event_type": event_type or ""},
+                flash=flash,
+            ))
+
+        def _download_audit(self, *, month=None):
+            months = audit.available_months(cfg.data_dir)
+            selected = month or (months[0] if months else dt.datetime.now(dt.timezone.utc)
+                                                            .strftime("%Y-%m"))
+            from pathlib import Path
+            csv_path = Path(cfg.data_dir) / "audit" / f"audit-{selected}.csv"
+            if not csv_path.exists():
+                self.send_error(404, "no audit for that month")
+                return
+            data = csv_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="audit-{selected}.csv"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _verify_audit_chain(self, form: dict):
+            month = form.get("month") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
+            result = audit.verify_chain(cfg.data_dir, month_key=month)
+            # Re-render the page with a verdict banner.
+            months = audit.available_months(cfg.data_dir)
+            rows = audit.read(cfg.data_dir, month_key=month, limit=500)
+            self._send_html(templates.audit_view(
+                rows, months=months, selected_month=month,
+                verify_result=result,
+            ))
 
     return H
 

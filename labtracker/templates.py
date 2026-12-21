@@ -5,12 +5,37 @@ Everything that comes from a user or from OD goes through html.escape() at the b
 import datetime as dt
 import html
 import json as _json
+import threading
 import urllib.parse
 
 from .config import STATUSES
 from .procedure_catalog import (
     RESTORATION_ORDER, RESTORATION_TO_CATEGORY, materials_json,
 )
+
+
+# Per-request current user, set by the web handler before any render call.
+# Read by layout() for the top-right chip. None means "no user picked".
+_tls = threading.local()
+
+
+def set_current_user(user: dict | None, next_url: str = "/") -> None:
+    """Set the current user for the top-nav chip in this request's thread.
+
+    `user` may be None (nobody signed in yet) or a dict with user_num and
+    display_name. `next_url` is round-tripped into the sign-in link so
+    the picker returns the person to where they were.
+    """
+    _tls.user = user
+    _tls.next_url = next_url
+
+
+def _current_user():
+    return getattr(_tls, "user", None)
+
+
+def _next_url():
+    return getattr(_tls, "next_url", "/")
 
 # Status is a dot on top of the tinted chip now — bold, high-contrast so it reads even when
 # the chip is a pale tint of the same hue.
@@ -254,6 +279,25 @@ details .help{margin-top:8px}
 .flash{padding:10px 14px;border-radius:8px;margin-bottom:1rem;font-size:13px}
 .flash.ok{background:#E1F5EE;color:#085041}
 .flash.err{background:#FCEBEB;color:#791F1F}
+.user-chip{display:inline-flex;align-items:center;gap:8px;font-size:12px;color:#444;padding:4px 10px;border-radius:999px;background:#F6F6F6;border:0.5px solid rgba(0,0,0,0.1)}
+.user-chip .uname{font-weight:500;color:#222}
+.user-chip a{color:#666;text-decoration:none;font-size:11px}
+.user-chip a:hover{color:#0C447C;text-decoration:underline}
+.user-chip.none{background:#FAEEDA;color:#854F0B;border-color:#ECC894}
+.user-chip.none a{color:#854F0B;font-weight:500}
+.picker{max-width:420px;margin:2rem auto;background:#fff;border-radius:12px;border:0.5px solid rgba(0,0,0,0.1);padding:1.75rem 1.75rem 1.5rem;box-shadow:0 2px 10px rgba(0,0,0,0.04)}
+.picker h2{margin:0 0 .25rem;font-size:18px;font-weight:500}
+.picker .sub{color:#666;font-size:13px;margin-bottom:1.25rem}
+.picker select{font-size:14px;padding:10px 12px;border:0.5px solid rgba(0,0,0,0.3);border-radius:8px;background:#fff;color:#222;font-family:inherit;width:100%;margin-bottom:1rem}
+.picker .foot{justify-content:space-between;align-items:center;border-top:0;padding-top:0}
+.audit-tbl{width:100%;border-collapse:collapse;font-size:12px}
+.audit-tbl th,.audit-tbl td{text-align:left;padding:6px 8px;vertical-align:top;border-bottom:0.5px solid rgba(0,0,0,0.06)}
+.audit-tbl th{font-weight:500;color:#666;font-size:11px;text-transform:uppercase;letter-spacing:.05em;background:#F6F6F6;position:sticky;top:0}
+.audit-tbl td.ts{font-family:'SF Mono',Consolas,monospace;color:#555;white-space:nowrap}
+.audit-tbl td.evt{font-weight:500}
+.audit-tbl td.det{font-family:'SF Mono',Consolas,monospace;color:#444;font-size:11px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chain-ok{display:inline-block;background:#E1F5EE;color:#085041;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:500}
+.chain-bad{display:inline-block;background:#FCEBEB;color:#791F1F;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:500}
 """
 
 
@@ -265,6 +309,23 @@ def layout(title, body, nav_active="", setup_needed=False):
         banner = ('<div class="setup-banner"><span><b>Finish setup:</b> Open Dental keys aren\'t '
                   'connected yet, so patient and procedure lookup are off.</span>'
                   '<a href="/setup">Go to Setup →</a></div>')
+    user = _current_user()
+    nxt = urllib.parse.quote(_next_url())
+    if user:
+        chip = (
+            f'<span class="user-chip" title="User #{_e(user["user_num"])}">'
+            f'<span>Signed in as</span>'
+            f'<span class="uname">{_e(user["display_name"])}</span>'
+            f'<a href="/users/pick?next={nxt}">switch</a>'
+            f'</span>'
+        )
+    else:
+        chip = (
+            f'<span class="user-chip none">'
+            f'<span>Not signed in</span>'
+            f'<a href="/users/pick?next={nxt}">sign in</a>'
+            f'</span>'
+        )
     return f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -276,8 +337,10 @@ def layout(title, body, nav_active="", setup_needed=False):
   <span class="brand">LabTracker</span>
   <a class="{_na('cal')}" href="/calendar">Calendar</a>
   <a class="{_na('list')}" href="/calendar?view=list">List</a>
+  <a class="{_na('audit')}" href="/audit">Audit</a>
   <a class="{_na('setup')}" href="/setup">Setup</a>
   <div class="right">
+    {chip}
     <a class="btn" href="/cases/new">+ New case</a>
   </div>
 </nav>
@@ -1331,3 +1394,169 @@ def _software_section(info, preview):
   </div>
   {preview_html}
 """
+
+
+def users_pick(users, next_url: str = "/", error: str | None = None,
+               current_user_num: int | None = None) -> str:
+    """Sign-in picker: dropdown of OD users → sets a cookie for 24h."""
+    err_html = f'<div class="flash err">{_e(error)}</div>' if error else ""
+    if not users:
+        body = f"""
+<div class="picker">
+  <h2>Sign in to LabTracker</h2>
+  <p class="sub">No users yet.</p>
+  <p class="help">LabTracker couldn't fetch the user list from Open Dental. Check
+  that OD keys are configured in <a href="/setup">Setup</a>, then come back here.</p>
+</div>
+"""
+        return layout("Sign in", body, nav_active="")
+
+    opts = []
+    for u in users:
+        sel = " selected" if current_user_num and int(u["user_num"]) == int(current_user_num) else ""
+        opts.append(
+            f'<option value="{_e(u["user_num"])}"{sel}>{_e(u["display_name"])}'
+            f'{(" (" + _e(u["user_name"]) + ")") if (u["user_name"] and u["user_name"] != u["display_name"]) else ""}'
+            f'</option>'
+        )
+    body = f"""
+<div class="picker">
+  <h2>Sign in to LabTracker</h2>
+  <p class="sub">Pick your name. The choice sticks on this workstation for 24 hours.</p>
+  {err_html}
+  <form method="post" action="/users/pick">
+    <input type="hidden" name="next" value="{_e(next_url)}">
+    <select name="user_num" required autofocus>
+      <option value="" disabled{" selected" if not current_user_num else ""}>— pick a user —</option>
+      {''.join(opts)}
+    </select>
+    <div class="foot">
+      <span class="hint" style="margin:0">
+        The office's OD user list — pulled from Open Dental.
+      </span>
+      <button class="btn" type="submit">Continue</button>
+    </div>
+  </form>
+</div>
+"""
+    return layout("Sign in", body, nav_active="")
+
+
+def audit_view(rows, months: list[str], selected_month: str,
+               verify_result: dict | None = None,
+               filters: dict | None = None,
+               flash: str | None = None) -> str:
+    """Audit log viewer: table of events, filter chips, chain verify, download."""
+    filters = filters or {}
+    f_user = (filters.get("user_num") or "").strip()
+    f_case = (filters.get("case_id") or "").strip()
+    f_evt  = (filters.get("event_type") or "").strip()
+    flash_html = f'<div class="flash ok">{_e(flash)}</div>' if flash else ""
+
+    month_opts = []
+    for m in months:
+        sel = " selected" if m == selected_month else ""
+        month_opts.append(f'<option value="{_e(m)}"{sel}>{_e(m)}</option>')
+    if not months:
+        month_opts.append(f'<option value="{_e(selected_month)}">{_e(selected_month)}</option>')
+
+    if verify_result is None:
+        verify_html = ""
+    elif verify_result.get("ok"):
+        verify_html = (
+            f'<div class="flash ok">Chain OK — {verify_result.get("rows", 0)} rows verified. '
+            f'Last hash: <code>{_e(str(verify_result.get("last_hash","") )[:16])}…</code></div>'
+        )
+    else:
+        verify_html = (
+            f'<div class="flash err"><b>Chain broken at line '
+            f'{_e(verify_result.get("first_broken_line"))}.</b> '
+            f'Expected prev_hash '
+            f'<code>{_e(str(verify_result.get("expected_prev","") )[:16])}…</code>, '
+            f'found <code>{_e(str(verify_result.get("found_prev","") )[:16])}…</code>. '
+            f'Either the file was edited, or a row was deleted.</div>'
+        )
+
+    body_rows = []
+    for r in rows:
+        case_cell = ""
+        cid = r.get("case_id") or ""
+        if cid:
+            case_cell = f'<a href="/cases/{_e(cid)}">#{_e(cid)}</a>'
+        status_cell = ""
+        fs = r.get("from_status") or ""
+        ts_ = r.get("to_status") or ""
+        if fs and ts_:
+            status_cell = f"{_e(fs)} → {_e(ts_)}"
+        elif ts_:
+            status_cell = f"→ {_e(ts_)}"
+        elif fs:
+            status_cell = _e(fs)
+        body_rows.append(
+            "<tr>"
+            f'<td class="ts">{_e(r.get("timestamp",""))}</td>'
+            f'<td>{_e(r.get("user_name") or r.get("user_num","") or "—")}</td>'
+            f'<td>{_e(r.get("source_ip","") or "—")}</td>'
+            f'<td class="evt">{_e(r.get("event_type",""))}</td>'
+            f'<td>{case_cell}</td>'
+            f'<td>{_e(r.get("patient",""))}</td>'
+            f'<td>{status_cell}</td>'
+            f'<td class="det" title="{_e(r.get("details",""))}">{_e(r.get("details",""))}</td>'
+            "</tr>"
+        )
+    table_body = "".join(body_rows) or (
+        '<tr><td colspan="8" style="text-align:center;color:#888;padding:2rem">No events match the filter.</td></tr>'
+    )
+
+    body = f"""
+<div class="card">
+  <div class="head">
+    <div class="range">Audit log</div>
+    <div style="display:flex;gap:6px;align-items:center">
+      <form method="get" action="/audit" style="margin:0;display:flex;gap:6px;align-items:center">
+        <select name="month" onchange="this.form.submit()" style="font-size:12px;padding:5px 8px;border-radius:6px;border:0.5px solid rgba(0,0,0,0.3)">
+          {''.join(month_opts)}
+        </select>
+        <input class="in" style="width:120px;font-size:12px;padding:5px 8px"
+               type="text" name="user_num" value="{_e(f_user)}" placeholder="UserNum">
+        <input class="in" style="width:100px;font-size:12px;padding:5px 8px"
+               type="text" name="case_id"  value="{_e(f_case)}" placeholder="Case #">
+        <input class="in" style="width:120px;font-size:12px;padding:5px 8px"
+               type="text" name="event_type" value="{_e(f_evt)}" placeholder="event_type">
+        <button class="btn sec" type="submit" style="padding:5px 10px;font-size:12px">Filter</button>
+      </form>
+      <form method="post" action="/audit/verify" style="margin:0">
+        <input type="hidden" name="month" value="{_e(selected_month)}">
+        <button class="btn sec" type="submit" style="padding:5px 10px;font-size:12px">Verify chain</button>
+      </form>
+      <a class="btn" href="/audit/download?month={_e(selected_month)}" style="padding:5px 10px;font-size:12px">Download CSV</a>
+    </div>
+  </div>
+  {flash_html}
+  {verify_html}
+  <div style="max-height:70vh;overflow-y:auto;border:0.5px solid rgba(0,0,0,0.08);border-radius:8px">
+  <table class="audit-tbl">
+    <thead>
+      <tr>
+        <th style="width:160px">When (UTC)</th>
+        <th style="width:140px">User</th>
+        <th style="width:110px">Source</th>
+        <th style="width:110px">Event</th>
+        <th style="width:60px">Case</th>
+        <th style="width:150px">Patient</th>
+        <th style="width:160px">Status</th>
+        <th>Details</th>
+      </tr>
+    </thead>
+    <tbody>
+      {table_body}
+    </tbody>
+  </table>
+  </div>
+  <p class="help" style="margin-top:12px">
+    Audit CSVs live at <code>C:\\ProgramData\\LabTracker\\audit\\audit-YYYY-MM.csv</code>.
+    One file per calendar month, append-only, hash-chained. Back up the whole folder.
+  </p>
+</div>
+"""
+    return layout("Audit", body, nav_active="audit")

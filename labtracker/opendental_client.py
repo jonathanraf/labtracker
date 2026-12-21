@@ -146,6 +146,35 @@ def get_next_appointment(cfg: ODConfig, pat_num: int) -> dict | None:
     return rows[0] if rows else None
 
 
+def list_od_users(cfg: ODConfig, *, include_hidden: bool = False) -> list[dict]:
+    """Current OD users. Pulls UserNum, UserName, FName, LName, IsHidden.
+
+    Used to populate the LabTracker sign-in picker. OD's userod rows hold
+    LabTracker's identity source — we never create our own users.
+    """
+    where = "" if include_hidden else " WHERE IsHidden = 0"
+    sql = (
+        "SELECT UserNum, UserName, FName, LName, IsHidden "
+        f"FROM userod{where} "
+        "ORDER BY LName, FName, UserName"
+    )
+    rows = query(cfg, sql)
+    out = []
+    for r in rows:
+        try:
+            un = int(r.get("UserNum"))
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "UserNum":  un,
+            "UserName": (r.get("UserName") or "").strip(),
+            "FName":    (r.get("FName") or "").strip(),
+            "LName":    (r.get("LName") or "").strip(),
+            "IsHidden": str(r.get("IsHidden", "0")) in ("1", "true", "True"),
+        })
+    return out
+
+
 def next_appointments_by_patnum(cfg: ODConfig, pat_nums: list[int]) -> dict[int, str]:
     """Earliest future scheduled appointment per PatNum. Returns {PatNum: 'YYYY-MM-DD'}."""
     if not pat_nums:
