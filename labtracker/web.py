@@ -166,12 +166,26 @@ def _handler_cls(cfg: Config, conn, conn_lock):
 
         def _require_user(self) -> bool:
             """For write routes: if there's no signed-in user, redirect to
-            /users/pick?next=<current_url> and return False. Caller returns
-            without doing further work."""
+            /users/pick?next=<referer> and return False. Caller returns
+            without doing further work.
+
+            The next URL is the Referer (the page the form was on), NOT
+            self.path — on a POST, self.path names the write endpoint and
+            a 303 would land the browser on a GET of that endpoint, which
+            404s. Falls back to /calendar when Referer is missing or
+            cross-origin.
+            """
             if self._current_user() is not None:
                 return True
-            nxt = urllib.parse.quote(self.path)
-            self._redirect(f"/users/pick?next={nxt}")
+            next_url = "/calendar"
+            ref = self.headers.get("Referer") or ""
+            if ref:
+                p = urllib.parse.urlparse(ref)
+                if p.path:
+                    next_url = p.path + (("?" + p.query) if p.query else "")
+            if not next_url.startswith("/"):
+                next_url = "/calendar"
+            self._redirect(f"/users/pick?next={urllib.parse.quote(next_url)}")
             return False
 
         def _audit(self, event_type: str, *,
