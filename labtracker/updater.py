@@ -1,15 +1,16 @@
-"""Remote update: office PCs fetch versioned release zips from a Drive
-folder, the admin reviews what's coming in, and clicks Apply.
+"""Remote update: office PCs fetch versioned release zips from a public
+URL (typically a Google Drive "anyone with the link" file), verify
+SHA-256 against a manifest, and swap the new package in.
 
-Design (same spirit as the earlier git-pull design, different mechanics)
------------------------------------------------------------------------
-Pull. The office PC reaches *out* to Google Drive — the practice LAN
+Design
+------
+Pull. The office PC reaches *out* over plain HTTPS — the practice LAN
 never has to accept inbound connections.
 
-Admin-triggered. No nightly cron: a bad release at 2am would lock the
-office out at 8am. Admin clicks "Check for updates", sees the version
-and notes, and clicks "Apply". Rollback restores the most recent
-backup folder.
+Admin-triggered. No nightly cron by default: a bad release at 2am
+would lock the office out at 8am. Admin clicks "Check for updates",
+sees the version and notes, and clicks "Apply". Rollback restores the
+most recent backup folder.
 
 No PHI in the update channel. `data/` (SQLite DB, backups,
 secrets.json) is never touched by apply or rollback. Only the
@@ -20,22 +21,32 @@ refuses to apply a zip whose bytes don't match.
 
 Trust boundary
 --------------
-    HTTPS to Drive + the service account's read-only scope + the
-    owner's control of the release folder + SHA-256 in the manifest.
+    HTTPS to the manifest + download hosts
+    + hard-to-guess shareable URL (Drive's anyone-with-link is a secret)
+    + SHA-256 of each zip in the manifest.
 
-The maintainer is the only one who can write to the release folder;
-each office's service account is read-only.
+The maintainer is the only one who can put a release in the folder;
+the shareable URL is treated like a password and never pasted into
+public channels.
+
+Stdlib only.
 """
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import io
 import json
 import logging
 import os
+import re
 import shutil
+import ssl
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
@@ -54,7 +65,6 @@ class UpdaterError(Exception):
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_DIR = Path(__file__).resolve().parent
 RESTART_MARKER = REPO_ROOT / ".restart-pending"
-MANIFEST_NAME = "releases.json"
 
 
 # ----- State -----
@@ -135,59 +145,79 @@ def _updater_cfg(config) -> dict:
         return {}
     if isinstance(up, dict):
         return dict(up)
-    # Dataclass or plain object: pull known fields off.
     keys = (
-        "drive_folder_id", "channel", "auto_check", "check_interval_hours",
+        "manifest_url", "channel", "auto_check", "check_interval_hours",
         "auto_apply", "keep_backups", "backup_dir",
     )
     return {k: getattr(up, k, None) for k in keys if getattr(up, k, None) is not None}
 
 
-def _folder_id(config) -> Optional[str]:
-    return _updater_cfg(config).get("drive_folder_id") or None
+def _manifest_url(config) -> Optional[str]:
+    return _updater_cfg(config).get("manifest_url") or None
 
 
 def _channel(config) -> str:
     return _updater_cfg(config).get("channel") or "stable"
 
 
-def _service_account_path(config) -> Optional[str]:
-    """Where the service account JSON file lives. Set via Setup -> Google."""
-    g = getattr(config, "google", None)
-    if g is None:
-        return None
-    return getattr(g, "service_account_path", None) or None
-
-
 def _configured(config) -> tuple[bool, Optional[str]]:
-    """(ok, reason_if_not_ok). Used by status() and gating checks."""
-    if not _folder_id(config):
-        return False, "No release folder ID in config [updater].drive_folder_id."
-    sa = _service_account_path(config)
-    if not sa:
-        return False, "No Google service account yet. Paste one in Setup → Google."
-    if not Path(sa).is_file():
-        return False, f"Service account JSON missing on disk: {sa}"
+    """(ok, reason_if_not_ok). status() + gating checks use this."""
+    if not _manifest_url(config):
+        return False, "No [updater].manifest_url in config.toml."
     return True, None
 
 
-# ----- Drive client (lazy, so a broken install can still render Setup) -----
+# ----- HTTPS fetch -----
 
-def _client(config, *, scope: Optional[str] = None):
+_USER_AGENT = f"LabTracker-Updater/{__version__}"
+
+
+def _http_get(url: str, *, timeout: float = 60.0) -> tuple[bytes, dict]:
+    """GET `url`, return (body_bytes, response_headers)."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Accept": "application/json, application/octet-stream, text/plain;q=0.9, */*;q=0.8",
+        },
+    )
+    ctx = ssl.create_default_context()
     try:
-        from .drive_client import DriveClient, SCOPE_READONLY
-    except ImportError as e:
-        raise UpdaterError(
-            "PyJWT[crypto] isn't installed on this PC. "
-            "Run: pip install -r requirements.txt"
-        ) from e
-    sa = _service_account_path(config)
-    if not sa:
-        raise UpdaterError("No Google service account configured.")
-    try:
-        return DriveClient(sa, scope=scope or SCOPE_READONLY)
-    except Exception as e:
-        raise UpdaterError(f"Can't initialise Drive client: {e}") from e
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.read(), dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        raise UpdaterError(f"HTTP {e.code} fetching {url}: {e.reason}") from e
+    except (urllib.error.URLError, OSError) as e:
+        raise UpdaterError(f"Network error fetching {url}: {e}") from e
+
+
+_DRIVE_CONFIRM_RE = re.compile(
+    r'href="(/uc\?export=download[^"]*confirm=[^"]+)"',
+    re.IGNORECASE,
+)
+
+
+def _follow_drive_confirm(body: bytes, original_url: str) -> Optional[str]:
+    """Google Drive returns an HTML interstitial for large downloads. Parse the
+    confirm link out and build an absolute URL, or return None if not an
+    interstitial."""
+    text = body[:65536].decode("utf-8", errors="replace")
+    m = _DRIVE_CONFIRM_RE.search(text)
+    if not m:
+        return None
+    rel = m.group(1).replace("&amp;", "&")
+    return urllib.parse.urljoin(original_url, rel)
+
+
+def _download_release_bytes(url: str) -> bytes:
+    """Download a release zip. Handles Drive's "are you sure?" interstitial."""
+    body, headers = _http_get(url, timeout=300.0)
+    ct = (headers.get("Content-Type") or "").lower()
+    if "text/html" in ct and len(body) < 500_000:
+        follow = _follow_drive_confirm(body, url)
+        if follow:
+            body, headers = _http_get(follow, timeout=300.0)
+    return body
 
 
 # ----- status() -----
@@ -197,11 +227,10 @@ def status(config=None) -> dict:
     surface as `configured=False` with a reason."""
     restart_pending = RESTART_MARKER.is_file()
     if config is None:
-        # Legacy call shape from older web.py; most callers will pass config.
         return {
             "app_version": __version__,
-            "source_kind": "drive",
-            "source_label": "Google Drive release folder",
+            "source_kind": "url",
+            "source_label": "Public HTTPS release manifest",
             "configured": False,
             "not_configured_reason": "Updater not initialised.",
             "restart_pending": restart_pending,
@@ -215,19 +244,25 @@ def status(config=None) -> dict:
     ok, reason = _configured(config)
     data_dir = Path(getattr(config, "data_dir", "data"))
     state = _read_state(data_dir)
-    folder_id = _folder_id(config) or ""
+    url = _manifest_url(config) or ""
     channel = _channel(config)
 
-    short = folder_id[:6] + "…" + folder_id[-4:] if len(folder_id) > 14 else folder_id
-    src_label = (
-        f"Google Drive · folder {short} · channel {channel}"
-        if folder_id
-        else "Google Drive (no folder configured)"
-    )
+    # Short-render the URL so the Setup page doesn't leak the whole secret-ish
+    # share link on every page load. Show scheme + host + ellipsis + last 8 chars.
+    if url:
+        try:
+            parsed = urllib.parse.urlparse(url)
+            tail = url[-8:] if len(url) > 32 else ""
+            short = f"{parsed.scheme}://{parsed.netloc}/…{tail}"
+        except Exception:
+            short = url
+        src_label = f"HTTPS · {short} · channel {channel}"
+    else:
+        src_label = "No manifest URL configured"
 
     return {
         "app_version": __version__,
-        "source_kind": "drive",
+        "source_kind": "url",
         "source_label": src_label,
         "configured": ok,
         "not_configured_reason": reason,
@@ -243,7 +278,7 @@ def status(config=None) -> dict:
 # ----- check_for_updates() -----
 
 def check_for_updates(config) -> dict:
-    """Fetch releases.json from Drive; compare its top entry on this
+    """Fetch the release manifest and compare its latest entry on this
     channel to the running version. Updates updater_state.json."""
     data_dir = Path(getattr(config, "data_dir", "data"))
     channel = _channel(config)
@@ -257,41 +292,35 @@ def check_for_updates(config) -> dict:
         _write_state(data_dir, state)
         raise UpdaterError(reason or "Updater not configured.")
 
-    folder_id = _folder_id(config)
+    url = _manifest_url(config)
     try:
-        client = _client(config)
-        meta = client.find_file_by_name(folder_id, MANIFEST_NAME)
-        if not meta:
-            raise UpdaterError(
-                f"{MANIFEST_NAME} not found in release folder. "
-                "Upload releases.json to the release folder on Drive."
-            )
-        raw = client.download_file(meta["id"])
-        manifest = json.loads(raw.decode("utf-8"))
+        body, _ = _http_get(url, timeout=60.0)
+        manifest = json.loads(body.decode("utf-8"))
     except UpdaterError:
-        state[K_LAST_CHECK_RESULT] = "error: Drive"
+        state[K_LAST_CHECK_RESULT] = "error: fetch manifest"
         _write_state(data_dir, state)
         raise
-    except Exception as e:
-        state[K_LAST_CHECK_RESULT] = f"error: {e!r}"
+    except json.JSONDecodeError as e:
+        state[K_LAST_CHECK_RESULT] = f"error: manifest is not JSON: {e}"
         _write_state(data_dir, state)
-        raise UpdaterError(f"Fetch manifest failed: {e!r}") from e
+        raise UpdaterError(
+            f"Manifest at {url} is not valid JSON: {e}"
+        ) from e
 
     releases = (manifest.get("channels") or {}).get(channel) or []
     if not releases:
         state[K_LAST_CHECK_RESULT] = f"error: no releases on channel '{channel}'"
         _write_state(data_dir, state)
-        raise UpdaterError(
-            f"No releases on channel '{channel}' in {MANIFEST_NAME}."
-        )
+        raise UpdaterError(f"No releases on channel '{channel}' in manifest.")
 
     latest = releases[0]
-    if "version" not in latest or "zip_name" not in latest or "sha256" not in latest:
-        state[K_LAST_CHECK_RESULT] = "error: malformed release entry"
-        _write_state(data_dir, state)
-        raise UpdaterError(
-            "Top release entry is missing version/zip_name/sha256."
-        )
+    for req in ("version", "url", "sha256"):
+        if not latest.get(req):
+            state[K_LAST_CHECK_RESULT] = f"error: release missing '{req}'"
+            _write_state(data_dir, state)
+            raise UpdaterError(
+                f"Top release entry missing required field {req!r}."
+            )
 
     available = is_newer(latest["version"], __version__)
     state[K_LAST_CHECK_RESULT] = "ok"
@@ -354,8 +383,7 @@ def _prune_backups(bd: Path, keep: int) -> None:
 def apply_update(config) -> dict:
     """Download the pending release (or re-check first), verify SHA-256,
     swap the labtracker/ package, and write the restart marker. The
-    current process does not exit here — call schedule_restart() when
-    you're ready."""
+    current process does not exit here — call schedule_restart()."""
     data_dir = Path(getattr(config, "data_dir", "data"))
     state = _read_state(data_dir)
     release = state.get(K_PENDING_RELEASE)
@@ -369,44 +397,37 @@ def apply_update(config) -> dict:
     if not ok:
         raise UpdaterError(reason or "Updater not configured.")
 
-    folder_id = _folder_id(config)
-    client = _client(config)
-    zip_name = release["zip_name"]
+    url = release["url"]
     want_sha = str(release["sha256"]).lower().strip()
     new_version = release["version"]
 
-    # Fetch the zip
-    meta = client.find_file_by_name(folder_id, zip_name)
-    if not meta:
-        raise UpdaterError(
-            f"Release zip {zip_name!r} not found in the release folder."
-        )
-    data = client.download_file(meta["id"])
+    data = _download_release_bytes(url)
     got_sha = hashlib.sha256(data).hexdigest()
     if got_sha != want_sha:
         raise UpdaterError(
-            f"SHA-256 mismatch for {zip_name}: "
-            f"expected {want_sha}, got {got_sha}"
+            f"SHA-256 mismatch for v{new_version}: "
+            f"expected {want_sha}, got {got_sha}. "
+            "Someone may have replaced the file on the host, or the download was truncated."
         )
 
-    # Save to disk so we can zipfile-validate and extract it
+    # Save to disk so we can zipfile-validate and extract
     updates_dir = data_dir / "updates"
     updates_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = updates_dir / zip_name
+    zip_path = updates_dir / f"labtracker-{new_version}.zip"
     tmp = zip_path.with_suffix(".tmp")
     tmp.write_bytes(data)
     tmp.replace(zip_path)
 
     _validate_zip(zip_path)
 
-    # Back up the current package
+    # Back up current package
     bd = _backup_dir(config)
     bd.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     backup = bd / f"labtracker-{__version__}-{stamp}"
     shutil.copytree(PACKAGE_DIR, backup)
 
-    # Extract to a sibling dir and swap
+    # Extract into a sibling, then swap
     t = int(time.time())
     extract_root = REPO_ROOT / f".labtracker-new-{t}"
     extract_root.mkdir()
@@ -510,14 +531,16 @@ def rollback(config, backup_name: Optional[str] = None) -> dict:
     _write_state(data_dir, state)
 
     try:
-        RESTART_MARKER.write_text(f"{_utc_iso()} rollback to {target_name}\n", encoding="utf-8")
+        RESTART_MARKER.write_text(
+            f"{_utc_iso()} rollback to {target_name}\n", encoding="utf-8"
+        )
     except OSError:
         pass
 
     return {"ok": True, "restored_from": target_name}
 
 
-# ----- Restart signalling (same shape as before) -----
+# ----- Restart signalling (unchanged interface) -----
 
 def schedule_restart(delay_sec: float = 1.5) -> None:
     """Flush the current HTTP response, then exit. Supervisor restarts us."""
@@ -540,7 +563,7 @@ def clear_restart_marker() -> None:
         pass
 
 
-# ----- Background poller (optional; opt in via [updater].auto_check) -----
+# ----- Background poller (opt-in) -----
 
 class UpdatePoller(threading.Thread):
     daemon = True
@@ -555,7 +578,6 @@ class UpdatePoller(threading.Thread):
         self._stop.set()
 
     def run(self) -> None:
-        # Stagger initial check so many offices don't hit Drive together.
         if self._stop.wait(60.0 + (os.getpid() % 300)):
             return
         while not self._stop.is_set():

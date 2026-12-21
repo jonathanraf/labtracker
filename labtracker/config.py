@@ -48,9 +48,12 @@ class GoogleConfig:
 
 @dataclass
 class UpdaterConfig:
-    # Drive folder ID that holds releases.json + release zips. Required for
-    # remote updates; set per office in config.toml.
-    drive_folder_id: str | None = None
+    # Public HTTPS URL to the release manifest (releases.json). The manifest
+    # lists each release's version, SHA-256, and download URL. The maintainer
+    # publishes it to a Google Drive "anyone with the link, Viewer" file (or
+    # any other HTTPS host); the link acts as a secret, so keep it out of
+    # commits and public channels.
+    manifest_url: str | None = None
     # "stable" or "beta" — which channel in releases.json this office follows.
     channel: str = "stable"
     # If true, poll Drive for updates in the background at this interval and
@@ -164,7 +167,7 @@ def load(path: Path) -> Config:
     google = GoogleConfig()
     u = data.get("updater", {})
     updater = UpdaterConfig(
-        drive_folder_id=(u.get("drive_folder_id") or None),
+        manifest_url=(u.get("manifest_url") or None),
         channel=str(u.get("channel") or "stable"),
         auto_check=bool(u.get("auto_check", False)),
         check_interval_hours=int(u.get("check_interval_hours", 24)),

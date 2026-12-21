@@ -24,11 +24,11 @@ base_url = "https://api.opendental.com/api/v1"
 config_ini_path = "G:/My Drive/odreports/config.ini"
 
 [updater]
-# Google Drive folder that holds releases.json + release zips.
-# Get this ID from the folder's URL: https://drive.google.com/drive/folders/<THIS_PART>
-# Share the folder with the per-office service account (Viewer) so the office PC
-# can read it. See DEPLOY.md.
-drive_folder_id = ""
+# Public HTTPS URL to the release manifest (releases.json). Typically a Google
+# Drive "anyone with the link, Viewer" file shared by the maintainer:
+#   https://drive.google.com/uc?export=download&id=<FILE_ID_OF_releases.json>
+# Treat this URL like a password — anyone with it can read the folder's code.
+manifest_url = ""
 
 # "stable" — production releases. Flip to "beta" to test a release at one office
 # before promoting to stable.

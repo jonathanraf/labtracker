@@ -27,9 +27,9 @@ customer_key  = ""
 # config_ini_path = "G:/My Drive/odreports/config.ini"
 
 [updater]
-# Leave drive_folder_id empty in dev; the Software block will show "not configured"
-# instead of hitting Drive. Flip it on once a dev release folder is set up.
-drive_folder_id = ""
+# Leave manifest_url empty in dev; the Software block will show "not configured"
+# instead of hitting the network. Set it once a dev release channel is up.
+manifest_url = ""
 channel = "stable"
 auto_check = false
 check_interval_hours = 24

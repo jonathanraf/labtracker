@@ -1,28 +1,37 @@
 #!/usr/bin/env python3
-"""Build a LabTracker release and (optionally) publish it to the Drive
-release folder.
+"""Build a LabTracker release zip and emit a manifest entry to paste
+into releases.json.
 
 Usage
 -----
-Build-only (no network):
+    python scripts/release.py 0.3.1 "Fix overdue filter edge case."
 
-    python scripts/release.py 0.3.0 "Fix overdue filter edge case."
-
-With --upload, publishes to the Drive release folder: uploads the zip,
-reads the existing releases.json (if any), prepends the new entry on the
-configured channel, and uploads the updated releases.json.
-
-    python scripts/release.py 0.3.0 "Fix overdue filter edge case." \\
-        --upload \\
-        --service-account C:\\labtracker-release\\release-account.json \\
-        --folder-id 1AbCdEfGhIjKlMnOpQrStUvWxYz0123456
-
-The service account used here MUST have Editor access to the Drive
-folder (unlike the per-office service accounts, which are Viewer).
-
-Outputs (local, in dist/):
+Outputs (in dist/):
     labtracker-<version>.zip
-    manifest-entry.json      # the entry for releases.json
+    manifest-entry.json      # the entry to prepend into releases.json
+
+Publish flow (manual):
+  1. Upload dist/labtracker-<version>.zip to the Drive release folder.
+     Right-click the uploaded file -> Share -> change general access to
+     "Anyone with the link, Viewer". Copy the file ID from its URL.
+  2. Open releases.json in the release folder (or create it from the
+     template below). Prepend the manifest-entry.json object to the
+     appropriate channel array, pasting the Drive download URL for the
+     zip as `url`:
+         https://drive.google.com/uc?export=download&id=<ZIP_FILE_ID>
+  3. Save releases.json back to the folder (replace, keep the same
+     file so the shareable URL stays stable).
+
+releases.json shape:
+    {
+      "channels": {
+        "stable": [
+          { "version": "0.3.1", "url": "...", "sha256": "...", ... },
+          { ... older ... }
+        ],
+        "beta": []
+      }
+    }
 """
 from __future__ import annotations
 
@@ -78,7 +87,7 @@ def entry_for(zip_path: Path, version: str, notes: str, channel: str) -> dict:
     data = zip_path.read_bytes()
     return {
         "version": version,
-        "zip_name": zip_path.name,
+        "url": "FILL_IN_AFTER_UPLOAD",  # replace with Drive download URL
         "sha256": hashlib.sha256(data).hexdigest(),
         "size": len(data),
         "released_at": (
@@ -92,75 +101,19 @@ def entry_for(zip_path: Path, version: str, notes: str, channel: str) -> dict:
     }
 
 
-def upload_release(
-    service_account: str, folder_id: str, zip_path: Path, entry: dict
-) -> None:
-    # Imported here so build-only usage doesn't need PyJWT.
-    sys.path.insert(0, str(ROOT))
-    from labtracker.drive_client import DriveClient, SCOPE_FILE
-
-    client = DriveClient(service_account, scope=SCOPE_FILE)
-
-    # 1) Upload the zip (replacing any existing same-name file)
-    zip_bytes = zip_path.read_bytes()
-    print(f"Uploading {zip_path.name} ({len(zip_bytes):,} bytes) to folder {folder_id}...")
-    meta = client.upload_or_replace(
-        folder_id, zip_path.name, zip_bytes, content_type="application/zip"
-    )
-    print(f"  -> file id {meta.get('id')}")
-
-    # 2) Fetch existing releases.json (may not exist yet)
-    existing = client.find_file_by_name(folder_id, "releases.json")
-    if existing:
-        print(f"Fetching existing releases.json (id {existing['id']})...")
-        manifest = json.loads(client.download_file(existing["id"]).decode("utf-8"))
-    else:
-        print("No releases.json yet — creating.")
-        manifest = {"channels": {"stable": [], "beta": []}}
-
-    # 3) Prepend the new entry in its channel
-    channels = manifest.setdefault("channels", {})
-    chan = channels.setdefault(entry["channel"], [])
-    # Remove any prior entry for this version so we don't double-list
-    chan = [c for c in chan if c.get("version") != entry["version"]]
-    chan.insert(0, entry)
-    channels[entry["channel"]] = chan
-
-    # 4) Upload the new releases.json
-    body = json.dumps(manifest, indent=2).encode("utf-8")
-    print(f"Uploading releases.json ({len(body):,} bytes)...")
-    client.upload_or_replace(
-        folder_id, "releases.json", body, content_type="application/json"
-    )
-    print("Published.")
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("version", help='Semver string, e.g. "0.3.0"')
+    ap.add_argument("version", help='Semver string, e.g. "0.3.1"')
     ap.add_argument("notes", help="Short release notes (one line)")
     ap.add_argument(
         "--channel", default="stable", choices=("stable", "beta"),
         help="Which channel this release goes on. Default: stable.",
     )
-    ap.add_argument(
-        "--upload", action="store_true",
-        help="Publish to Drive after building. Requires --service-account and --folder-id.",
-    )
-    ap.add_argument(
-        "--service-account",
-        help="Path to service-account JSON with Editor access to the release folder.",
-    )
-    ap.add_argument(
-        "--folder-id",
-        help="Drive folder ID of the release folder.",
-    )
     args = ap.parse_args()
 
-    # Sanity: labtracker/__init__.py must have the version bumped first.
     current = read_version_py()
     if current != args.version:
         print(
@@ -180,26 +133,17 @@ def main() -> int:
     print(f"Wrote  {entry_path}")
     print()
     print(json.dumps(entry, indent=2))
-
-    if args.upload:
-        if not args.service_account or not args.folder_id:
-            print("\n--upload requires both --service-account and --folder-id",
-                  file=sys.stderr)
-            return 2
-        print()
-        upload_release(args.service_account, args.folder_id, zip_path, entry)
-    else:
-        print()
-        print("Next steps (manual publish):")
-        print(f"  1. Upload {zip_path.name} to the Drive release folder.")
-        print(
-            "  2. Open releases.json in the same folder (create it if it doesn't exist)"
-            f" and prepend the entry above to the '{args.channel}' channel."
-        )
-        print(
-            "  Or re-run this with --upload --service-account ... --folder-id ..."
-            " to publish automatically."
-        )
+    print()
+    print("Next steps (manual publish):")
+    print(f"  1. Upload {zip_path.name} to the Drive release folder.")
+    print("     Make it 'Anyone with the link, Viewer'. Copy its file ID.")
+    print("  2. Replace the 'url' placeholder above with:")
+    print("       https://drive.google.com/uc?export=download&id=<ZIP_FILE_ID>")
+    print("  3. Edit releases.json in the release folder — prepend this entry")
+    print(f"     to the '{args.channel}' channel array. Save/replace the same")
+    print("     file (don't make a new one) so its shareable URL stays stable.")
+    print()
+    print("Each office picks it up on their next Check for updates click.")
     return 0
 
 

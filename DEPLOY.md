@@ -15,22 +15,25 @@ status history in a local SQLite database on the host PC.
 
 Patient data stays inside your network. The only outbound calls are to
 the Open Dental HQ-hosted API (your office's keys) and to Google Drive
-for application updates (described below). Neither carries patient
-data.
+to check for application updates (described below). Neither carries
+patient data.
 
 ---
 
 ## What you'll receive
 
-The office IT contact for your practice will give you three things:
+The office IT contact for your practice will give you two things:
 
 1. **A bootstrap zip** — e.g. `labtracker-0.3.0.zip`. The initial
    application files.
-2. **A service-account JSON** — e.g. `labtracker-sa-your-office.json`.
-   A read-only credential that lets your office PC fetch future updates
-   from the maintainer's Google Drive. Keep this file secret.
-3. **A release folder ID** — a Drive folder ID (a long string like
-   `1AbCdEfGh...`). Where update releases live.
+2. **A manifest URL** — a single long Google Drive link, e.g.
+   `https://drive.google.com/uc?export=download&id=1AbCdEfGh...`.
+   This is the URL the PC polls to find out about new releases.
+
+Treat the manifest URL like a password. Anyone who has it can see
+when new releases ship, so paste it into `config.toml` and don't put it
+in email or chat. There is no service-account JSON, no Google sign-in,
+and no API key anywhere in this flow.
 
 ---
 
@@ -48,6 +51,9 @@ You'll need:
    Dental HQ). You can finish the install without them and add them on
    the Setup page later.
 
+No other dependencies. LabTracker is pure Python standard library — no
+`pip install` step.
+
 ---
 
 ## Install
@@ -61,15 +67,12 @@ mkdir C:\LabTracker
 Expand-Archive labtracker-0.3.0.zip C:\LabTracker-extracted
 # Move the labtracker/ folder and other files into place
 Move-Item C:\LabTracker-extracted\labtracker C:\LabTracker\
-# (Also copy config.example.toml, README.md, DEPLOY.md, requirements.txt
+# (Also copy config.example.toml, README.md, DEPLOY.md
 #  into C:\LabTracker if they came in the bootstrap.)
 
 cd C:\LabTracker
 
-# 2. Install Python dependencies (one time)
-pip install -r requirements.txt
-
-# 3. Copy the production config template and open it in Notepad
+# 2. Copy the production config template and open it in Notepad
 copy config.example.toml config.toml
 notepad config.toml
 ```
@@ -83,13 +86,13 @@ In `config.toml`:
   app.
 - Under `[opendental]`, leave `developer_key` and `customer_key` blank
   — you'll enter them in the Setup page.
-- Under `[updater]`, set `drive_folder_id` to the folder ID you were
-  given. Leave `channel = "stable"` unless told otherwise.
+- Under `[updater]`, paste the **manifest URL** you were given into
+  `manifest_url`. Leave `channel = "stable"` unless told otherwise.
 
 Then:
 
 ```powershell
-# 4. First run — creates the SQLite DB and starts the web server.
+# 3. First run — creates the SQLite DB and starts the web server.
 python -m labtracker --config config.toml run
 ```
 
@@ -102,17 +105,16 @@ http://192.168.1.50:8766/
 
 (Substitute the dedicated PC's actual IP.)
 
-Open **Setup** in the top nav. Two sections to fill in:
+Open **Setup** in the top nav. One section to fill in now:
 
 1. **Open Dental → Developer key / Customer key** → paste yours → **Save
    & test**. Should say "OD connection OK".
-2. **Google → Paste service-account JSON** → paste the entire contents
-   of the `labtracker-sa-your-office.json` file your office IT gave you
-   → **Save**.
 
-With both saved, scroll to the **Software** section at the bottom. It
-should show your version number and `Google Drive · folder … · channel
-stable`. Click **Check for updates** to confirm the connection works.
+Scroll to the **Software** section at the bottom. It should show your
+version number and a short preview of the manifest URL, plus
+`channel stable`. Click **Check for updates** to confirm the manifest
+URL works. (It should say either "Up to date" or show the next
+release's details.)
 
 That's it — LabTracker is running. Leave the PowerShell window open (or
 set up Task Scheduler to run the command at boot; see README's deploy
@@ -122,27 +124,30 @@ playbook).
 
 ## Getting updates
 
-New versions are published to the shared Drive release folder. The
+New versions are published to a shared Google Drive release folder. The
 office PC does **not** auto-update — a human clicks a button when you
 want the new version.
 
 Updates run from **Setup → Software**:
 
 1. Click **Check for updates**. The PC fetches the release manifest
-   from Drive (signed and verified against SHA-256).
+   over HTTPS from the manifest URL you configured.
 2. A preview appears showing the new version, release notes, and
    download size.
 3. Review it. If anything looks wrong or you're not ready, do nothing —
    you can walk away safely.
 4. When you're happy, click **Apply update**. The PC downloads the new
-   zip, verifies its SHA-256, backs up the current install, swaps the
-   new code in.
+   zip, verifies its **SHA-256** against the hash in the manifest,
+   backs up the current install, and swaps the new code in. If the
+   SHA-256 doesn't match the manifest — e.g. the zip was tampered with
+   in transit — the update is refused and nothing changes on disk.
 5. Click **Restart**. The service stops, your supervisor (Task
    Scheduler / NSSM) restarts it on the new version, and the page
    comes back within a few seconds.
 
-Your database, Open Dental keys, and Google credentials are never
-touched during an update. Only the application code changes.
+Your database, Open Dental keys, and `config.toml` are never touched
+during an update. Only the application code (`labtracker/` package)
+changes.
 
 ---
 
@@ -172,10 +177,11 @@ Then restart the service (or click Restart in Setup).
 Each office is an independent copy of the app:
 
 - Its own PC, database, and Open Dental keys (never shared across offices).
-- Its own service-account JSON. The maintainer generates one SA per
-  office and shares the release folder with each. Revoking an office =
-  removing its SA from the folder's sharing.
-- Same `drive_folder_id` and same `channel` across all offices.
+- The same manifest URL is used by every office. There is no per-office
+  credential to manage. To stop a specific office from receiving further
+  updates, the only lever is to tell them to clear `manifest_url` in
+  their `config.toml`; rotating the URL for everyone would require
+  re-sharing a new URL with the other offices.
 
 Hand this file to whoever is doing the install.
 
@@ -183,14 +189,15 @@ Hand this file to whoever is doing the install.
 
 ## Getting help
 
-- **"Updater not configured"** on the Setup page → your
-  `drive_folder_id` is blank in `config.toml`, or the service-account
-  JSON hasn't been pasted in Setup → Google.
-- **"Drive API returned HTTP 403"** → the service account doesn't have
-  access to the release folder. Your office IT contact needs to share
-  the folder with the SA's email address (Viewer permission).
-- **"PyJWT isn't installed"** → run `pip install -r requirements.txt`
-  from `C:\LabTracker`.
+- **"Updater not configured"** on the Setup page → your `manifest_url`
+  is blank in `config.toml`. Paste the URL you were given, save, and
+  restart the service.
+- **"Manifest HTTP 404"** or **"Manifest HTTP 403"** → the manifest
+  URL has changed or the file isn't shared "Anyone with the link,
+  Viewer". Ask your office IT contact for the current URL.
+- **"SHA-256 mismatch"** on Apply → the downloaded zip doesn't match
+  what the manifest promised. Don't click Apply again; email your
+  office IT contact. The current install is untouched.
 - **Open Dental connection issues** → double-check the developer and
   customer keys on the Setup page. Test surfaces the exact error from
   Open Dental's API.
