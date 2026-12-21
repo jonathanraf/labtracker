@@ -2,6 +2,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# Release build output
+dist/
+
 # Per-install data — must never leave the office PC.
 data/
 *.db

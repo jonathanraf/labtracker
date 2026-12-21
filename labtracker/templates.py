@@ -1263,55 +1263,50 @@ def setup_page(*, od_status, google_status, web_info, sync_info, update_info,
 
 def _software_section(info, preview):
     """The "Software" block on the Setup page: version, source, and the update workflow."""
-    # Row 1 — version + sha
-    if info["is_git_clone"]:
-        sha = info["sha_short"] or "?"
-        branch = _e(info["branch"] or "?")
-        state_dot = "err" if info["has_local_changes"] else "ok"
-        detail = f"{_e(info['remote'] or 'no remote')} · branch {branch} · commit {_e(sha)}"
-        if info["has_local_changes"]:
-            detail += ' · <b style="color:#A32D2D">local edits present — updates blocked</b>'
-        label = f"v{_e(info['app_version'])}"
+    # Row 1 — version + configuration state
+    label = f"v{_e(info['app_version'])}"
+    if info.get("configured"):
+        state_dot = "ok"
+        detail = _e(info.get("source_label") or "Google Drive release folder")
+        if info.get("last_check_at"):
+            detail += f' · last checked {_e(info["last_check_at"])}'
     else:
         state_dot = "err"
-        label = f"v{_e(info['app_version'])}"
-        detail = "Not a git clone — remote update is off. See README: Deploy."
+        detail = _e(info.get("not_configured_reason")
+                    or "Remote update not configured.")
 
     check_btn = ""
-    if info["is_git_clone"] and not info["has_local_changes"]:
+    if info.get("configured"):
         check_btn = ('<form method="post" action="/setup/check-update" style="margin:0">'
                      '<button class="btn sec" type="submit">Check for updates</button></form>')
 
     restart_banner = ""
-    if info["restart_pending"]:
+    if info.get("restart_pending"):
         restart_banner = ('<div class="flash ok" style="background:#E6F1FB;color:#0C447C">'
                           'LabTracker was restarted after an update. '
-                          f'Running commit <code>{_e(info["sha_short"] or "?")}</code>.</div>')
+                          f'Running v<code>{_e(info["app_version"])}</code>.</div>')
 
     preview_html = ""
     if preview and preview.get("available"):
-        commits_html = "".join(
-            f'<div class="upd-commit"><code class="upd-sha">{_e(c["sha"])}</code> '
-            f'<span class="upd-sub">{_e(c["subject"])}</span> '
-            f'<span class="upd-when">· {_e(c["author"])} · {_e(c["when"])}</span></div>'
-            for c in preview["commits"]
-        )
-        more = ""
-        if preview["commits_ahead"] > len(preview["commits"]):
-            more = (f'<div class="upd-commit" style="color:#888">'
-                    f'+{preview["commits_ahead"] - len(preview["commits"])} older commits</div>')
-        diff_html = (f'<pre class="upd-diff">{_e(preview["diffstat"])}</pre>'
-                     if preview.get("diffstat") else "")
+        release = preview.get("release") or {}
+        notes = (release.get("notes") or "").strip()
+        notes_html = (f'<div class="upd-commit">{_e(notes)}</div>'
+                      if notes else '<div class="upd-commit" style="color:#888">'
+                                    'No release notes.</div>')
+        released_at = release.get("released_at", "")
+        size = release.get("size")
+        size_label = ""
+        if isinstance(size, int) and size > 0:
+            size_label = f" · {size // 1024} KB"
         preview_html = f"""
   <div class="upd-preview">
     <div class="upd-head">
-      <b style="font-weight:500">{preview["commits_ahead"]} new commit(s)</b>
-      <span style="color:#666">· <code>{_e(preview["local_sha_short"])}</code> → <code>{_e(preview["remote_sha_short"])}</code></span>
+      <b style="font-weight:500">New version: v{_e(release.get("version", "?"))}</b>
+      <span style="color:#666">· <code>{_e(preview.get("current", "?"))}</code> → <code>{_e(preview.get("latest", "?"))}</code>{_e(size_label)}</span>
     </div>
-    <div class="upd-commits">{commits_html}{more}</div>
-    {diff_html}
+    <div class="upd-commits">{notes_html}</div>
     <div class="foot" style="justify-content:space-between;padding-top:12px">
-      <span style="font-size:11px;color:#666">Apply does a fast-forward pull, then prompts to restart. No data in <code>data/</code> is touched.</span>
+      <span style="font-size:11px;color:#666">Apply downloads the release from Drive, verifies its SHA-256, backs up the current install, swaps it in, then prompts to restart. No data in <code>data/</code> is touched.{(' · released ' + _e(released_at)) if released_at else ''}</span>
       <form method="post" action="/setup/apply-update" style="margin:0">
         <button class="btn go" type="submit">Apply update</button>
       </form>

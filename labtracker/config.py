@@ -47,6 +47,25 @@ class GoogleConfig:
 
 
 @dataclass
+class UpdaterConfig:
+    # Drive folder ID that holds releases.json + release zips. Required for
+    # remote updates; set per office in config.toml.
+    drive_folder_id: str | None = None
+    # "stable" or "beta" — which channel in releases.json this office follows.
+    channel: str = "stable"
+    # If true, poll Drive for updates in the background at this interval and
+    # (if auto_apply is on) install them. Default off — admin presses the
+    # Check button and reviews the preview.
+    auto_check: bool = False
+    check_interval_hours: int = 24
+    auto_apply: bool = False
+    # How many previous package backups to keep for rollback.
+    keep_backups: int = 3
+    # Optional override for where backups live. Default: <data_dir>/backups/labtracker/
+    backup_dir: str | None = None
+
+
+@dataclass
 class SyncConfig:
     enabled: bool = False
     poll_interval_minutes: int = 15
@@ -65,6 +84,7 @@ class Config:
     opendental: ODConfig
     sync: SyncConfig
     google: GoogleConfig
+    updater: UpdaterConfig
     dev_mode: bool = False
     # Cap on lab turnaround. The real due date is min(today + due_cap_days, next scheduled
     # OD appointment) — whichever comes first. Applies to both auto-sync and the manual
@@ -142,12 +162,23 @@ def load(path: Path) -> Config:
         categories=dict(s.get("categories", {})),
     )
     google = GoogleConfig()
+    u = data.get("updater", {})
+    updater = UpdaterConfig(
+        drive_folder_id=(u.get("drive_folder_id") or None),
+        channel=str(u.get("channel") or "stable"),
+        auto_check=bool(u.get("auto_check", False)),
+        check_interval_hours=int(u.get("check_interval_hours", 24)),
+        auto_apply=bool(u.get("auto_apply", False)),
+        keep_backups=int(u.get("keep_backups", 3)),
+        backup_dir=(u.get("backup_dir") or None),
+    )
     cfg = Config(
         data_dir=data_dir,
         web=web,
         opendental=od,
         sync=sync,
         google=google,
+        updater=updater,
         dev_mode=bool(data.get("dev_mode", False)),
         due_cap_days=int(data.get("due_cap_days", 14)),
         _od_baseline_dev=od.developer_key,

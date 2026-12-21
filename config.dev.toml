@@ -26,6 +26,16 @@ customer_key  = ""
 # Or share with bookapp:
 # config_ini_path = "G:/My Drive/odreports/config.ini"
 
+[updater]
+# Leave drive_folder_id empty in dev; the Software block will show "not configured"
+# instead of hitting Drive. Flip it on once a dev release folder is set up.
+drive_folder_id = ""
+channel = "stable"
+auto_check = false
+check_interval_hours = 24
+auto_apply = false
+keep_backups = 3
+
 [sync]
 # When enabled + OD keys are set, the server polls Open Dental for newly-Completed procedures
 # whose ADA code belongs to a category you've turned on below. Each new procedure becomes a

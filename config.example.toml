@@ -23,6 +23,29 @@ base_url = "https://api.opendental.com/api/v1"
 # Prefer sharing with bookapp so there's one place to rotate keys:
 config_ini_path = "G:/My Drive/odreports/config.ini"
 
+[updater]
+# Google Drive folder that holds releases.json + release zips.
+# Get this ID from the folder's URL: https://drive.google.com/drive/folders/<THIS_PART>
+# Share the folder with the per-office service account (Viewer) so the office PC
+# can read it. See DEPLOY.md.
+drive_folder_id = ""
+
+# "stable" — production releases. Flip to "beta" to test a release at one office
+# before promoting to stable.
+channel = "stable"
+
+# Background polling. Default off — an admin clicks Check for updates in Setup when
+# they want it. Turn auto_check on if you want a nightly check without a click.
+auto_check = false
+check_interval_hours = 24
+# auto_apply is DANGEROUS — a bad release at 2am locks the office out at 8am.
+# Leave off unless you have good reason.
+auto_apply = false
+
+# Rollback history. Each install keeps this many previous labtracker/ package
+# backups to roll back to from Setup or the CLI.
+keep_backups = 3
+
 [sync]
 enabled = true
 poll_interval_minutes = 15

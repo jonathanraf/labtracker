@@ -416,7 +416,7 @@ def _handler_cls(cfg: Config, conn, conn_lock):
             }
             return dict(od_status=od_status, google_status=google_status,
                         web_info=web_info, sync_info=sync_info,
-                        update_info=updater.status(),
+                        update_info=updater.status(cfg),
                         flash=flash, error=error, test_result=test_result)
 
         def _render_setup(self, *, update_preview=None, **kwargs):
@@ -507,35 +507,37 @@ def _handler_cls(cfg: Config, conn, conn_lock):
 
         def _check_update(self):
             try:
-                res = updater.check_for_updates()
+                res = updater.check_for_updates(cfg)
             except updater.UpdaterError as e:
                 return self._render_setup(error=f"Update check failed: {e}")
             if not res["available"]:
                 return self._render_setup(flash=(
-                    f"Up to date. Current: {res['sha_short']} on {res['branch']}."))
+                    f"Up to date. Current: v{res['current']} (channel {res['channel']})."))
             # Stash the result on the handler class so apply has it (avoid re-fetching
-            # the network for the preview → apply flow). Keyed by remote sha so a later
-            # push doesn't let us apply a preview the admin never saw.
+            # the network for the preview → apply flow). Keyed by the target version so a
+            # later release can't be applied without the admin seeing its preview.
             self.__class__._last_check = res
             return self._render_setup(update_preview=res)
 
         def _apply_update(self):
-            # Require that the admin saw the preview this remote_sha was computed from.
+            # Require that the admin saw the preview this version was computed from.
             try:
-                remote_sha = (self.__class__.__dict__.get("_last_check") or {}).get("remote_sha")
+                pending_version = (
+                    self.__class__.__dict__.get("_last_check") or {}
+                ).get("latest")
             except Exception:
-                remote_sha = None
-            if not remote_sha:
+                pending_version = None
+            if not pending_version:
                 return self._render_setup(error=(
                     "Click 'Check for updates' first — the preview of what's coming in "
                     "must be shown before Apply."))
             try:
-                res = updater.apply_update()
+                res = updater.apply_update(cfg)
             except updater.UpdaterError as e:
                 return self._render_setup(error=f"Apply failed: {e}")
             self.__class__._last_check = None
             return self._render_setup(flash=(
-                f"Pulled {res['before_short']} → {res['after_short']}. Click Restart to "
+                f"Installed v{res['after']} (was v{res['before']}). Click Restart to "
                 "load the new code."))
 
         def _do_restart(self):
