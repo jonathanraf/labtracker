@@ -1,39 +1,37 @@
 # LabTracker — install guide for an office
 
-A one-page guide for installing LabTracker on a dedicated PC on your
-practice's LAN. Give this to whoever will set up the PC. For developer
-docs, read `README.md` instead.
+A one-page guide for installing LabTracker on a dedicated Windows PC on
+your practice's LAN. Give this to whoever will set up the PC.
 
 ---
 
 ## What LabTracker is
 
-An in-house dental lab case tracker. One PC in the office runs it; every
-workstation opens it in a web browser. It pulls patient and procedure
-data from Open Dental on demand, and keeps lab cases, materials, and
-status history in a local SQLite database on the host PC.
+An in-house dental lab case tracker. One PC in the office runs it;
+every workstation opens it in a web browser. It pulls patient and
+procedure data from Open Dental on demand, and keeps lab cases,
+materials, and status history in a local SQLite database on the host
+PC.
 
 Patient data stays inside your network. The only outbound calls are to
 the Open Dental HQ-hosted API (your office's keys) and to Google Drive
-to check for application updates (described below). Neither carries
-patient data.
+to check for application updates. Neither carries patient data.
 
 ---
 
 ## What you'll receive
 
-The office IT contact for your practice will give you two things:
+From your office IT contact:
 
-1. **A bootstrap zip** — e.g. `labtracker-0.3.0.zip`. The initial
-   application files.
-2. **A manifest URL** — a single long Google Drive link, e.g.
-   `https://drive.google.com/uc?export=download&id=1AbCdEfGh...`.
-   This is the URL the PC polls to find out about new releases.
+1. **Installer download link** — a Google Drive share-by-link URL
+   pointing at `LabTrackerSetup-<version>.exe` (~11 MB).
+2. **Your office's Open Dental developer key and customer key** —
+   sent separately via your office's secure channel (1Password,
+   encrypted email, etc.). You'll enter these on the Setup page after
+   install.
 
-Treat the manifest URL like a password. Anyone who has it can see
-when new releases ship, so paste it into `config.toml` and don't put it
-in email or chat. There is no service-account JSON, no Google sign-in,
-and no API key anywhere in this flow.
+The manifest URL for software updates is pre-baked into the installer
+— you don't need to type it.
 
 ---
 
@@ -41,167 +39,161 @@ and no API key anywhere in this flow.
 
 You'll need:
 
-1. **A dedicated Windows PC** that stays on during office hours. Nothing
-   fancy — any machine from the last 5 years works. Wired LAN
-   connection, static IP on your workstation subnet.
-2. **Python 3.11 or newer**. Download from
-   [python.org](https://www.python.org/downloads/windows/). During
-   install, tick **"Add python.exe to PATH"**.
-3. **Your Open Dental developer key and customer key** (from Open
-   Dental HQ). You can finish the install without them and add them on
-   the Setup page later.
+1. **A dedicated Windows 10/11 PC** that stays on during office hours.
+   Any machine from the last 5 years works. Wired LAN connection,
+   static IP on your workstation subnet.
+2. **Administrator rights** on that PC (for the install step).
+3. **Your workstation subnet in CIDR notation**, e.g. `192.168.1.0/24`.
+   To find it, open PowerShell and run:
+   `Get-NetIPConfiguration | Where-Object { $_.IPv4Address }`
+   Take the IPv4 address, zero out the last octet, add `/<Prefix>`.
 
-No other dependencies. LabTracker is pure Python standard library — no
-`pip install` step.
+That's it. No Python install, no PowerShell scripts, no `pip install`.
 
 ---
 
 ## Install
 
-Open **PowerShell** on the office PC and run these commands one at a
-time.
+**Five minutes, five clicks.**
+
+1. **Download** `LabTrackerSetup-<version>.exe` from the link your IT
+   contact gave you. Save it anywhere.
+2. **Double-click** the downloaded file.
+3. **UAC prompt** → click Yes.
+4. **Welcome** page → Next.
+5. **LabTracker configuration** page:
+   - **Workstation subnet** — enter your subnet, e.g. `192.168.1.0/24`.
+   - **Manifest URL** — leave as-is (pre-filled).
+   - Click Next.
+6. **Ready to Install** → Install. Progress bar runs for ~10 seconds.
+7. **Finish** — leave the "Open LabTracker setup page in browser"
+   checkbox ticked. Your default browser opens to
+   `http://localhost:8766/setup`.
+
+At this point LabTracker is already running as a Windows service and
+will auto-start every time this PC boots. You'll see a `LabTracker`
+service in `services.msc`, set to Automatic.
+
+### One-time Open Dental setup
+
+On the Setup page in your browser:
+
+1. **Open Dental → Developer key / Customer key** → paste the two
+   keys your IT contact gave you → **Save & test**. You should see
+   "OD connection OK".
+2. Scroll to **Software**. It should show your version number and the
+   manifest URL. Click **Check for updates** — expect "Up to date".
+
+You're done. Tell your workstations to open
+`http://<host-PC's-IP>:8766/` — they should see the case calendar.
+
+---
+
+## How updates work
+
+New versions are published to the shared Drive release folder. The PC
+does **not** auto-update — a human clicks a button when they want the
+new version.
+
+**Setup → Software → Check for updates**:
+1. The PC fetches the release manifest over HTTPS from Drive (no auth).
+2. If a newer version is available, a preview appears: new version,
+   release notes, download size.
+3. Review it. If you're not ready, do nothing — walk away safely.
+4. When ready, click **Apply update**. The PC downloads the new zip,
+   verifies its SHA-256 against the manifest, backs up the current
+   install into `C:\ProgramData\LabTracker\backups\labtracker\`, and
+   swaps the new code in. If the SHA-256 doesn't match — e.g. the zip
+   was tampered with in transit — the update is refused and nothing
+   changes on disk.
+5. Click **Restart**. The service stops, the Windows service manager
+   auto-restarts it on the new version within ~2 seconds, and the
+   page comes back.
+
+Your database, Open Dental keys, and configuration are never touched
+during an update. Only the application code changes.
+
+---
+
+## Rollback
+
+Each install keeps the 3 previous versions as backups in
+`C:\ProgramData\LabTracker\backups\labtracker\`.
+
+**From an elevated PowerShell**:
 
 ```powershell
-# 1. Unzip the bootstrap into C:\LabTracker
-mkdir C:\LabTracker
-Expand-Archive labtracker-0.3.0.zip C:\LabTracker-extracted
-# Move the labtracker/ folder and other files into place
-Move-Item C:\LabTracker-extracted\labtracker C:\LabTracker\
-# (Also copy config.example.toml, README.md, DEPLOY.md
-#  into C:\LabTracker if they came in the bootstrap.)
-
-cd C:\LabTracker
-
-# 2. Copy the production config template and open it in Notepad
-copy config.example.toml config.toml
-notepad config.toml
+sc.exe stop LabTracker
+# Replace with the backup folder you want to roll back to:
+Copy-Item 'C:\ProgramData\LabTracker\backups\labtracker\labtracker-0.3.0-*' `
+          'C:\Program Files\LabTracker\labtracker' -Recurse -Force
+sc.exe start LabTracker
 ```
 
-In `config.toml`:
+A one-click Rollback button in the Setup page is planned for a near-term
+release.
 
-- Set `data_dir` to a writable path on this PC (e.g.
-  `C:/ProgramData/LabTracker`). Create that folder first.
-- Under `[web]`, set `allowed_clients` to your workstation subnet
-  (e.g. `["192.168.1.0/24"]`) so only in-office machines can open the
-  app.
-- Under `[opendental]`, leave `developer_key` and `customer_key` blank
-  — you'll enter them in the Setup page.
-- Under `[updater]`, paste the **manifest URL** you were given into
-  `manifest_url`. Leave `channel = "stable"` unless told otherwise.
+---
 
-Then:
+## Uninstall
+
+**Settings → Apps → Installed apps → LabTracker → Uninstall**.
+Stops the service, removes the install, **keeps**
+`C:\ProgramData\LabTracker\` intact — so your case database, config,
+and Open Dental keys survive. Re-installing later picks up where you
+left off.
+
+To wipe everything: after uninstall, delete `C:\ProgramData\LabTracker\`
+manually.
+
+---
+
+## Troubleshooting
+
+### Setup page won't load
+From any PowerShell:
+```powershell
+Get-Service LabTracker                       # Status should be Running
+Get-Content C:\ProgramData\LabTracker\stderr.log -Tail 20
+```
+If the service is in Paused or Stopped, elevated:
+```powershell
+sc.exe stop LabTracker; Start-Sleep 2; sc.exe start LabTracker
+```
+
+### Workstations can't reach the host
+Confirm the host's IP hasn't changed (`ipconfig`) and that its subnet
+is in `C:\ProgramData\LabTracker\config.toml`'s `allowed_clients` list.
+Edit the file, then restart the service.
+
+### "Manifest HTTP 404" or "HTTP 403"
+The update manifest URL has changed or lost its Anyone-with-link
+sharing. Ask your IT contact for the current URL and paste it into
+`C:\ProgramData\LabTracker\config.toml`'s `[updater].manifest_url`,
+then restart the service.
+
+### "SHA-256 mismatch" on Apply
+The downloaded zip doesn't match what the manifest promised. Don't
+click Apply again; email your IT contact. The current install is
+untouched.
+
+Anything else — email the person who set up your office.
+
+---
+
+## Appendix — manual install (for developers)
+
+The installer is the officially supported path. If you need to run
+LabTracker from a Python checkout (dev, custom builds, CI):
 
 ```powershell
-# 3. First run — creates the SQLite DB and starts the web server.
+# Prerequisites: Python 3.11+ on PATH.
+git clone https://github.com/jonathanraf/labtracker.git C:\LabTracker
+cd C:\LabTracker
+copy config.example.toml config.toml
+# edit config.toml: set data_dir, [web].allowed_clients, [web].allow_plaintext_lan,
+# and [updater].manifest_url
 python -m labtracker --config config.toml run
 ```
 
-Open a browser on any workstation and go to the host PC's IP, port
-**8766**:
-
-```
-http://192.168.1.50:8766/
-```
-
-(Substitute the dedicated PC's actual IP.)
-
-Open **Setup** in the top nav. One section to fill in now:
-
-1. **Open Dental → Developer key / Customer key** → paste yours → **Save
-   & test**. Should say "OD connection OK".
-
-Scroll to the **Software** section at the bottom. It should show your
-version number and a short preview of the manifest URL, plus
-`channel stable`. Click **Check for updates** to confirm the manifest
-URL works. (It should say either "Up to date" or show the next
-release's details.)
-
-That's it — LabTracker is running. Leave the PowerShell window open (or
-set up Task Scheduler to run the command at boot; see README's deploy
-playbook).
-
----
-
-## Getting updates
-
-New versions are published to a shared Google Drive release folder. The
-office PC does **not** auto-update — a human clicks a button when you
-want the new version.
-
-Updates run from **Setup → Software**:
-
-1. Click **Check for updates**. The PC fetches the release manifest
-   over HTTPS from the manifest URL you configured.
-2. A preview appears showing the new version, release notes, and
-   download size.
-3. Review it. If anything looks wrong or you're not ready, do nothing —
-   you can walk away safely.
-4. When you're happy, click **Apply update**. The PC downloads the new
-   zip, verifies its **SHA-256** against the hash in the manifest,
-   backs up the current install, and swaps the new code in. If the
-   SHA-256 doesn't match the manifest — e.g. the zip was tampered with
-   in transit — the update is refused and nothing changes on disk.
-5. Click **Restart**. The service stops, your supervisor (Task
-   Scheduler / NSSM) restarts it on the new version, and the page
-   comes back within a few seconds.
-
-Your database, Open Dental keys, and `config.toml` are never touched
-during an update. Only the application code (`labtracker/` package)
-changes.
-
----
-
-## If something goes wrong after an update
-
-Each install keeps 3 previous versions as backups in
-`data/backups/labtracker/`.
-
-**From the Setup page** (coming in a near-term release): one click on
-Rollback.
-
-**From the command line**, right now:
-
-```powershell
-cd C:\LabTracker
-python -m labtracker --config config.toml update-rollback
-# or specify a specific backup:
-# python -m labtracker --config config.toml update-rollback --backup labtracker-0.2.0-20261219T...
-```
-
-Then restart the service (or click Restart in Setup).
-
----
-
-## When new offices come online
-
-Each office is an independent copy of the app:
-
-- Its own PC, database, and Open Dental keys (never shared across offices).
-- The same manifest URL is used by every office. There is no per-office
-  credential to manage. To stop a specific office from receiving further
-  updates, the only lever is to tell them to clear `manifest_url` in
-  their `config.toml`; rotating the URL for everyone would require
-  re-sharing a new URL with the other offices.
-
-Hand this file to whoever is doing the install.
-
----
-
-## Getting help
-
-- **"Updater not configured"** on the Setup page → your `manifest_url`
-  is blank in `config.toml`. Paste the URL you were given, save, and
-  restart the service.
-- **"Manifest HTTP 404"** or **"Manifest HTTP 403"** → the manifest
-  URL has changed or the file isn't shared "Anyone with the link,
-  Viewer". Ask your office IT contact for the current URL.
-- **"SHA-256 mismatch"** on Apply → the downloaded zip doesn't match
-  what the manifest promised. Don't click Apply again; email your
-  office IT contact. The current install is untouched.
-- **Open Dental connection issues** → double-check the developer and
-  customer keys on the Setup page. Test surfaces the exact error from
-  Open Dental's API.
-- **Workstations can't reach the host** → confirm the host's IP
-  hasn't changed and that its subnet matches `allowed_clients` in
-  `config.toml`.
-- Anything else, email the person who set up your office.
+No `pip install` needed — the app is pure standard library.

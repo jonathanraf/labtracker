@@ -5,6 +5,9 @@ __pycache__/
 # Release build output
 dist/
 
+# Installer staging — recreated by scripts/build_installer.py on each build.
+installer/payload/
+
 # Per-install data — must never leave the office PC.
 data/
 *.db

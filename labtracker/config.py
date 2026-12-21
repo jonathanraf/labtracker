@@ -137,7 +137,7 @@ def _parse_allowed(raw) -> list[str]:
 
 
 def load(path: Path) -> Config:
-    text = Path(path).read_text(encoding="utf-8")
+    text = Path(path).read_text(encoding="utf-8-sig")
     data = tomllib.loads(text)
     data_dir = Path(data.get("data_dir", "./data")).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
