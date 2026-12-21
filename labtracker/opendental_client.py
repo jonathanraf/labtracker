@@ -147,16 +147,19 @@ def get_next_appointment(cfg: ODConfig, pat_num: int) -> dict | None:
 
 
 def list_od_users(cfg: ODConfig, *, include_hidden: bool = False) -> list[dict]:
-    """Current OD users. Pulls UserNum, UserName, FName, LName, IsHidden.
+    """Current OD users. Pulls UserNum + UserName + (optional) employee name.
 
-    Used to populate the LabTracker sign-in picker. OD's userod rows hold
-    LabTracker's identity source — we never create our own users.
+    `userod` holds the login (UserName) and links to `employee` via EmployeeNum
+    for a full real name. The join is LEFT so users with no employee row still
+    show up (service accounts, Admin). Used to populate the LabTracker sign-in
+    picker — we never create our own users.
     """
-    where = "" if include_hidden else " WHERE IsHidden = 0"
+    where = "" if include_hidden else " WHERE u.IsHidden = 0"
     sql = (
-        "SELECT UserNum, UserName, FName, LName, IsHidden "
-        f"FROM userod{where} "
-        "ORDER BY LName, FName, UserName"
+        "SELECT u.UserNum, u.UserName, e.FName, e.LName, u.IsHidden "
+        "FROM userod u LEFT JOIN employee e ON e.EmployeeNum = u.EmployeeNum"
+        f"{where} "
+        "ORDER BY COALESCE(e.LName, u.UserName), e.FName, u.UserName"
     )
     rows = query(cfg, sql)
     out = []
