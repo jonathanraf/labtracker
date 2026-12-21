@@ -52,6 +52,7 @@ Name: "{commonappdata}\LabTracker\backups"; Permissions: everyone-full
 Name: "{commonprograms}\LabTracker\Open LabTracker"; Filename: "http://localhost:8766/"
 Name: "{commonprograms}\LabTracker\LabTracker data folder"; Filename: "{commonappdata}\LabTracker"
 Name: "{commonprograms}\LabTracker\Uninstall LabTracker"; Filename: "{uninstallexe}"
+Name: "{commondesktop}\LabTracker"; Filename: "http://localhost:8766/"
 
 [Run]
 Filename: "http://localhost:8766/setup"; Description: "Open LabTracker setup page in browser"; Flags: shellexec postinstall skipifsilent nowait
