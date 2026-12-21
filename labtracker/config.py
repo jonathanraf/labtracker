@@ -70,10 +70,24 @@ class UpdaterConfig:
 
 @dataclass
 class SyncConfig:
-    enabled: bool = False
+    # Default to sync-on across every restoration category. The user-facing
+    # effect of a missing [sync] section is "Sync from OD" returning
+    # "no categories enabled" — not useful for a brand-new install, so we
+    # make the default do the obvious thing. Offices that want to narrow
+    # the set (or turn it off) write an explicit [sync.categories] block
+    # in config.toml.
+    enabled: bool = True
     poll_interval_minutes: int = 15
     lookback_days: int = 30
-    categories: dict[str, bool] = field(default_factory=dict)
+    categories: dict[str, bool] = field(default_factory=lambda: {
+        "crowns":          True,
+        "bridges":         True,
+        "dentures":        True,
+        "partials":        True,
+        "occlusal_guards": True,
+        "stents":          True,
+        "retainers":       True,
+    })
 
     @property
     def enabled_keys(self) -> set[str]:

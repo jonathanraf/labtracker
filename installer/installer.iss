@@ -149,7 +149,21 @@ begin
     'channel = "stable"' + #13#10 +
     'auto_check = false' + #13#10 +
     'auto_apply = false' + #13#10 +
-    'keep_backups = 3' + #13#10;
+    'keep_backups = 3' + #13#10 + #13#10 +
+    '[sync]' + #13#10 +
+    '# Pull scheduled OD procedures into LabTracker cases automatically.' + #13#10 +
+    '# Set a category to false below to skip it.' + #13#10 +
+    'enabled = true' + #13#10 +
+    'poll_interval_minutes = 15' + #13#10 +
+    'lookback_days = 30' + #13#10 + #13#10 +
+    '[sync.categories]' + #13#10 +
+    'crowns          = true' + #13#10 +
+    'bridges         = true' + #13#10 +
+    'dentures        = true' + #13#10 +
+    'partials        = true' + #13#10 +
+    'occlusal_guards = true' + #13#10 +
+    'stents          = true' + #13#10 +
+    'retainers       = true' + #13#10;
 end;
 
 procedure RunNssm(Args: string);
