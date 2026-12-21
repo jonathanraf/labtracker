@@ -124,7 +124,7 @@ begin
   DataDir := TomlEscape(ExpandConstant('{commonappdata}\LabTracker'));
 
   Result :=
-    '# LabTracker configuration — written by the installer.' + #13#10 +
+    '# LabTracker configuration -- written by the installer.' + #13#10 +
     '# You can edit this file and restart the LabTracker Windows service' + #13#10 +
     '# to pick up changes.' + #13#10 + #13#10 +
     'data_dir = "' + DataDir + '"' + #13#10 +
@@ -205,7 +205,7 @@ begin
     ForceDirectories(ConfigDir);
     if not FileExists(ConfigPath) then
     begin
-      SaveStringToFile(ConfigPath, BuildConfigToml(), False);
+      SaveStringToUTF8File(ConfigPath, BuildConfigToml(), False);
     end;
     RegisterLabTrackerService;
   end;
