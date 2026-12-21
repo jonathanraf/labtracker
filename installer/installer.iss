@@ -132,7 +132,10 @@ begin
     '[web]' + #13#10 +
     'host = "0.0.0.0"' + #13#10 +
     'port = 8766' + #13#10 +
-    'allowed_clients = ["127.0.0.1/32", "' + Subnet + '"]' + #13#10 + #13#10 +
+    'allowed_clients = ["127.0.0.1/32", "' + Subnet + '"]' + #13#10 +
+    '# Plain HTTP over the trusted office LAN. See HIPAA.md.' + #13#10 +
+    '# To add TLS: set web.tls_cert and web.tls_key to PEM paths, then remove this flag.' + #13#10 +
+    'allow_plaintext_lan = true' + #13#10 + #13#10 +
     '[opendental]' + #13#10 +
     '# Fill these in on the Setup page in the browser after install.' + #13#10 +
     'developer_key = ""' + #13#10 +
