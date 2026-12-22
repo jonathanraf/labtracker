@@ -422,18 +422,37 @@ def list_open_cases(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ))
 
 
+_SORT_FIELDS = {
+    # key → (SQL expression, nulls_last clause for ASC)
+    "due":      ("due_date",            "due_date IS NULL"),
+    "patient":  ("patient_name",        "patient_name IS NULL OR patient_name = ''"),
+    "category": ("category_key",        "category_key IS NULL OR category_key = ''"),
+    # Status in workflow order (Impression=0 ... Delivered=last), not alphabetical.
+    # Generates a CASE expression from STATUSES.
+    "status":   ("_status_idx",         "status IS NULL"),
+}
+
+
 def list_cases(
     conn: sqlite3.Connection,
     *,
     status: str | None = None,
     overdue: bool = False,
     today_iso: str | None = None,
+    sort: str = "due",
+    direction: str = "asc",
+    category: str | None = None,
 ) -> list[sqlite3.Row]:
-    """Filtered list for the list page.
+    """Filtered + sorted list for the list page.
 
     status: exact match (any status in STATUSES including 'Delivered'); when given, Delivered
         is NOT hidden, so "All" shows open cases only but "Delivered" shows delivered cases.
     overdue: only open cases past their due_date. Mutually meaningful with status=None.
+    category: exact match against category_key (crowns, bridges, dentures, partials,
+        occlusal_guards, stents, retainers). Independent from status/overdue; combines
+        with them.
+    sort: one of due | patient | category | status (default: due).
+    direction: asc | desc (default: asc).
     """
     where = []
     args: list = []
@@ -447,8 +466,37 @@ def list_cases(
         args.append(status)
     else:
         where.append("status != 'Delivered'")
+    if category:
+        where.append("category_key = ?")
+        args.append(category)
+
+    if sort not in _SORT_FIELDS:
+        sort = "due"
+    direction = "desc" if str(direction).lower() == "desc" else "asc"
+
+    field, nulls_expr = _SORT_FIELDS[sort]
+    if sort == "status":
+        # Build a CASE that maps each status name to its STATUSES index, so the
+        # ordering follows the workflow (Impression → ... → Delivered) and not
+        # alphabetical.
+        whens = " ".join(f"WHEN '{s}' THEN {i}" for i, s in enumerate(STATUSES))
+        field_sql = f"CASE status {whens} ELSE 999 END"
+    else:
+        field_sql = field
+    # Nulls last for ASC, nulls first for DESC. Secondary tiebreaker on
+    # due_date so rows inside the same category/status still have a stable
+    # chronological order.
+    order_bits = []
+    if direction == "asc":
+        order_bits.append(f"({nulls_expr})")
+        order_bits.append(f"{field_sql} ASC")
+    else:
+        order_bits.append(f"{field_sql} DESC")
+    order_bits.append("due_date IS NULL")
+    order_bits.append("due_date ASC")
+    order_bits.append("case_id ASC")
     sql = (f"SELECT * FROM cases WHERE {' AND '.join(where)} "
-           f"ORDER BY due_date IS NULL, due_date, case_id")
+           f"ORDER BY {', '.join(order_bits)}")
     return list(conn.execute(sql, args))
 
 

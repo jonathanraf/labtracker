@@ -174,6 +174,9 @@ a:hover{text-decoration:underline}
 .sw{width:3px;height:10px;border-radius:2px;display:inline-block;vertical-align:1px;margin-right:5px}
 .list-tbl{width:100%;border-collapse:separate;border-spacing:0 6px;font-size:13px}
 .list-tbl th{text-align:left;font-weight:500;color:#666;font-size:11px;text-transform:uppercase;letter-spacing:.05em;padding:4px 10px}
+.list-tbl th.th-sort a{color:#666}
+.list-tbl th.th-sort a:hover{color:#111}
+.list-tbl th.th-sort-on a{color:#111;font-weight:600}
 .list-tbl td{padding:10px 10px;vertical-align:middle;border-top:0.5px solid transparent;border-bottom:0.5px solid transparent}
 .list-tbl tr.row td{border-top-color:inherit;border-bottom-color:inherit}
 .list-tbl tr.row td:first-child{border-left:0.5px solid transparent;border-radius:8px 0 0 8px;padding-left:12px}
@@ -491,7 +494,8 @@ def month_view(first_day, grid, today, setup_needed=False):
     return layout("Calendar", body, "cal", setup_needed=setup_needed)
 
 
-def list_view(cases, flash=None, setup_needed=False, active_filter="all"):
+def list_view(cases, flash=None, setup_needed=False, active_filter="all",
+              sort="due", direction="asc", active_category=None):
     today_iso = dt.date.today().isoformat()
     rows = []
     for c in cases:
@@ -552,15 +556,44 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all"):
         )
     flash_html = f'<div class="flash ok">{_e(flash)}</div>' if flash else ""
 
+    # Build a URL preserving the current status/overdue selection plus the given
+    # overrides. Pass None to drop a param from the URL (e.g. to clear a filter).
+    _SENTINEL = object()
+    def _url(*, status=_SENTINEL, overdue=_SENTINEL, category=_SENTINEL,
+             sort=_SENTINEL, direction=_SENTINEL):
+        params = []
+        params.append(("view", "list"))
+        # status/overdue: keep current unless overridden
+        cur_status = status if status is not _SENTINEL else (
+            active_filter if active_filter in STATUSES else None)
+        cur_overdue = overdue if overdue is not _SENTINEL else (active_filter == "overdue")
+        if cur_overdue:
+            params.append(("filter", "overdue"))
+        elif cur_status:
+            params.append(("status", cur_status))
+        cur_cat = category if category is not _SENTINEL else active_category
+        if cur_cat:
+            params.append(("category", cur_cat))
+        cur_sort = sort if sort is not _SENTINEL else _sort
+        if cur_sort and cur_sort != "due":
+            params.append(("sort", cur_sort))
+        cur_dir = direction if direction is not _SENTINEL else _dir
+        if cur_dir == "desc":
+            params.append(("dir", "desc"))
+        return "/calendar?" + urllib.parse.urlencode(params)
+
+    _sort = sort if sort in ("due", "patient", "category", "status") else "due"
+    _dir = "desc" if str(direction).lower() == "desc" else "asc"
+
     # Status-filter chip row. "All" = any open (!= Delivered); each status = exact match;
-    # "Overdue" = open and due_date < today. Clicking swaps the query string.
-    filter_items = [("all", "All", "/calendar?view=list")]
+    # "Overdue" = open and due_date < today. Clicking preserves category/sort.
+    filter_items = [("all", "All", _url(status=None, overdue=False))]
     for s in STATUSES:
         if s == "Delivered":
             continue
-        filter_items.append((s, s, f"/calendar?view=list&status={urllib.parse.quote(s)}"))
-    filter_items.append(("overdue", "Overdue", "/calendar?view=list&filter=overdue"))
-    filter_items.append(("Delivered", "Delivered", "/calendar?view=list&status=Delivered"))
+        filter_items.append((s, s, _url(status=s, overdue=False)))
+    filter_items.append(("overdue", "Overdue", _url(status=None, overdue=True)))
+    filter_items.append(("Delivered", "Delivered", _url(status="Delivered", overdue=False)))
     chips = []
     for key, label, href in filter_items:
         on = " on" if active_filter == key else ""
@@ -572,8 +605,45 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all"):
         chips.append(f'<a class="fchip{on}" href="{href}">{dot}{_e(label)}</a>')
     filter_bar = f'<div class="filter-bar">{"".join(chips)}</div>'
 
-    title = {"all": "Open cases", "overdue": "Overdue", "Delivered": "Delivered"}.get(
-        active_filter, f"{active_filter} cases")
+    # Category chip row. "All types" clears the category filter; each chip restricts
+    # the list to one procedure category. Chip is tinted with the category's own color.
+    cat_chips = [
+        f'<a class="fchip{"" if active_category else " on"}" '
+        f'href="{_url(category=None)}">All types</a>'
+    ]
+    for ckey in ("crowns", "bridges", "dentures", "partials",
+                 "occlusal_guards", "stents", "retainers"):
+        st = CATEGORY_STYLE[ckey]
+        on = " on" if active_category == ckey else ""
+        swatch = (f'<span style="display:inline-block;width:10px;height:10px;'
+                  f'border-radius:3px;background:{st["bg"]};border:1px solid {st["br"]};'
+                  f'margin-right:6px;vertical-align:-1px"></span>')
+        cat_chips.append(
+            f'<a class="fchip{on}" href="{_url(category=ckey)}">{swatch}{_e(st["label"])}</a>'
+        )
+    category_bar = f'<div class="filter-bar">{"".join(cat_chips)}</div>'
+
+    def _th(label, key):
+        # Clicking the active column toggles direction; another column resets to asc.
+        if _sort == key:
+            next_dir = "asc" if _dir == "desc" else "desc"
+            arrow = " ▾" if _dir == "desc" else " ▴"
+            on_cls = " th-sort-on"
+        else:
+            next_dir = "asc"
+            arrow = ""
+            on_cls = ""
+        href = _url(sort=key, direction=next_dir)
+        return (f'<th class="th-sort{on_cls}"><a href="{href}" '
+                f'style="color:inherit;text-decoration:none">{_e(label)}{arrow}</a></th>')
+
+    title_parts = [
+        {"all": "Open cases", "overdue": "Overdue", "Delivered": "Delivered"}.get(
+            active_filter, f"{active_filter} cases"),
+    ]
+    if active_category:
+        title_parts.append(f"· {CATEGORY_STYLE[active_category]['label']}s")
+    title = " ".join(title_parts)
 
     body = f"""
 <div class="card">
@@ -592,9 +662,10 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all"):
     </div>
   </div>
   {filter_bar}
+  {category_bar}
   <table class="list-tbl">
-    <thead><tr><th>Patient</th><th>Case</th><th>Status</th><th>Due</th><th></th></tr></thead>
-    <tbody>{''.join(rows) or '<tr><td colspan=5 class="empty">No open cases yet. Start one with <a href="/cases/new">+ New case</a>.</td></tr>'}</tbody>
+    <thead><tr>{_th("Patient","patient")}{_th("Case","category")}{_th("Status","status")}{_th("Due","due")}<th></th></tr></thead>
+    <tbody>{''.join(rows) or '<tr><td colspan=5 class="empty">No cases match. <a href="/calendar?view=list">Clear filters</a>.</td></tr>'}</tbody>
   </table>
 </div>
 """

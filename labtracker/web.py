@@ -261,10 +261,18 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                     if view == "list":
                         filt = (q.get("filter", [""])[0] or "").lower()
                         status = q.get("status", [""])[0] or None
+                        sort = (q.get("sort", ["due"])[0] or "due").lower()
+                        direction = (q.get("dir", ["asc"])[0] or "asc").lower()
+                        category = (q.get("category", [""])[0] or "").lower() or None
+                        if category not in templates.CATEGORY_STYLE or category == "_default":
+                            category = None
                         self._render_list(
                             flash=q.get("flash", [None])[0],
                             status=status if status in STATUSES else None,
                             overdue=(filt == "overdue"),
+                            sort=sort,
+                            direction=direction,
+                            category=category,
                         ); return
                     if view == "month":
                         start = q.get("start", [None])[0]
@@ -421,13 +429,18 @@ def _handler_cls(cfg: Config, conn, conn_lock):
             self._send_html(templates.month_view(first, grid, today,
                                                   setup_needed=self._setup_needed()))
 
-        def _render_list(self, flash=None, status=None, overdue=False):
+        def _render_list(self, flash=None, status=None, overdue=False,
+                         sort="due", direction="asc", category=None):
             with conn_lock:
-                cases = store.list_cases(conn, status=status, overdue=overdue)
+                cases = store.list_cases(
+                    conn, status=status, overdue=overdue,
+                    sort=sort, direction=direction, category=category,
+                )
             active = "overdue" if overdue else (status or "all")
             self._send_html(templates.list_view(
                 cases, flash=flash, active_filter=active,
                 setup_needed=self._setup_needed(),
+                sort=sort, direction=direction, active_category=category,
             ))
 
         def _render_detail(self, cid, flash=None):
