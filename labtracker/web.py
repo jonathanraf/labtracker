@@ -320,7 +320,27 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                 if path == "/sync/status":
                     self._send_json(sync_mod.status(conn, conn_lock)); return
                 if path == "/setup":
-                    self._render_setup(); return
+                    # Flash/error come in via query so PRG from POSTs works.
+                    flash = q.get("flash", [None])[0] or None
+                    error = q.get("error", [None])[0] or None
+                    preview = self.__class__.__dict__.get("_last_check")
+                    # One-shot test result stash: pop so a refresh doesn't keep it.
+                    test_result = getattr(self.__class__, "_last_test", None)
+                    if test_result is not None:
+                        try:
+                            delattr(self.__class__, "_last_test")
+                        except AttributeError:
+                            pass
+                    self._render_setup(
+                        flash=flash, error=error,
+                        update_preview=preview, test_result=test_result,
+                    ); return
+                # Stray GET on a Setup POST URL (e.g. the admin hit Refresh after an
+                # Apply): 404 was ugly here — forward to /setup so the URL bar
+                # recovers cleanly.
+                if path in ("/setup/apply-update", "/setup/check-update",
+                            "/setup/test-od", "/setup/restart"):
+                    self._redirect("/setup"); return
                 self.send_error(404)
             except Exception as e:
                 self.send_error(500, str(e))
@@ -682,7 +702,7 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                 patch.update({"od_developer_key": None, "od_customer_key": None})
                 secrets_store.update(cfg.data_dir, patch)
                 cfg.reload_secrets()
-                return self._render_setup(flash="OD keys cleared from this PC.")
+                return self._redirect("/setup?flash=OD+keys+cleared+from+this+PC.")
 
             if clear == "google":
                 patch.update({"google_service_account_path": None,
@@ -699,7 +719,7 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                         os.unlink(sa_path)
                     except OSError:
                         pass
-                return self._render_setup(flash="Google service account disconnected.")
+                return self._redirect("/setup?flash=Google+service+account+disconnected.")
 
             if section == "opendental":
                 dev = (form.get("od_developer_key") or "").strip()
@@ -709,10 +729,10 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                 if cus:
                     patch["od_customer_key"] = cus
                 if not patch:
-                    return self._render_setup(error="Nothing to save (both fields were empty).")
+                    return self._redirect("/setup?error=Nothing+to+save+(both+fields+were+empty).")
                 secrets_store.update(cfg.data_dir, patch)
                 cfg.reload_secrets()
-                return self._render_setup(flash="OD keys saved. Click Test to verify.")
+                return self._redirect("/setup?flash=OD+keys+saved.+Click+Test+to+verify.")
 
             if section == "google":
                 raw = (form.get("google_service_account_json") or "").strip()
@@ -721,11 +741,9 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                     try:
                         sa = _json.loads(raw)
                     except ValueError as e:
-                        return self._render_setup(error=f"That doesn't look like valid JSON: {e}")
+                        return self._redirect(f"/setup?error={urllib.parse.quote(f'That does not look like valid JSON: {e}')}")
                     if sa.get("type") != "service_account" or not sa.get("client_email"):
-                        return self._render_setup(error=(
-                            "This JSON isn't a service-account key. Download a new key from "
-                            "IAM & Admin → Service Accounts → Keys → Add key → JSON."))
+                        return self._redirect(f"/setup?error={urllib.parse.quote('This JSON is not a service-account key. Download a new key from IAM & Admin → Service Accounts → Keys → Add key → JSON.')}")
                     # Save the JSON file inside data_dir.
                     sa_path = cfg.data_dir / "google_service_account.json"
                     sa_path.write_text(_json.dumps(sa, indent=2), encoding="utf-8")
@@ -745,26 +763,26 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                     # Keep the existing sheet when they only updated the JSON.
                     pass
                 if not patch:
-                    return self._render_setup(error="Paste a service-account JSON or a Sheet ID to save.")
+                    return self._redirect("/setup?error=Paste+a+service-account+JSON+or+a+Sheet+ID+to+save.")
                 secrets_store.update(cfg.data_dir, patch)
                 cfg.reload_secrets()
-                return self._render_setup(flash="Google settings saved.")
+                return self._redirect("/setup?flash=Google+settings+saved.")
 
-            return self._render_setup(error=f"Unknown section: {section!r}")
+            return self._redirect(f"/setup?error={urllib.parse.quote(f'Unknown section: {section!r}')}")
 
         def _check_update(self):
             try:
                 res = updater.check_for_updates(cfg)
             except updater.UpdaterError as e:
-                return self._render_setup(error=f"Update check failed: {e}")
+                return self._redirect(f"/setup?error={urllib.parse.quote(f'Update check failed: {e}')}")
             if not res["available"]:
-                return self._render_setup(flash=(
-                    f"Up to date. Current: v{res['current']} (channel {res['channel']})."))
+                self.__class__._last_check = None
+                return self._redirect(f"/setup?flash={urllib.parse.quote(f'Up to date. Current: v{res['current']} (channel {res['channel']}).')}")
             # Stash the result on the handler class so apply has it (avoid re-fetching
             # the network for the preview → apply flow). Keyed by the target version so a
             # later release can't be applied without the admin seeing its preview.
             self.__class__._last_check = res
-            return self._render_setup(update_preview=res)
+            return self._redirect("/setup")
 
         def _apply_update(self):
             # Require that the admin saw the preview this version was computed from.
@@ -775,17 +793,16 @@ def _handler_cls(cfg: Config, conn, conn_lock):
             except Exception:
                 pending_version = None
             if not pending_version:
-                return self._render_setup(error=(
-                    "Click 'Check for updates' first — the preview of what's coming in "
-                    "must be shown before Apply."))
+                msg = ("Click 'Check for updates' first — the preview of what's "
+                       "coming in must be shown before Apply.")
+                return self._redirect(f"/setup?error={urllib.parse.quote(msg)}")
             try:
                 res = updater.apply_update(cfg)
             except updater.UpdaterError as e:
-                return self._render_setup(error=f"Apply failed: {e}")
+                return self._redirect(f"/setup?error={urllib.parse.quote(f'Apply failed: {e}')}")
             self.__class__._last_check = None
-            return self._render_setup(flash=(
-                f"Installed v{res['after']} (was v{res['before']}). Click Restart to "
-                "load the new code."))
+            msg = f"Installed v{res['after']} (was v{res['before']}). Click Restart to load the new code."
+            return self._redirect(f"/setup?flash={urllib.parse.quote(msg)}")
 
         def _do_restart(self):
             # Stamp the audit note *before* we exit, since the exit kills us.
@@ -805,18 +822,20 @@ def _handler_cls(cfg: Config, conn, conn_lock):
 
         def _test_od(self):
             if not self._has_od():
-                return self._render_setup(test_result={
+                self.__class__._last_test = {
                     "ok": False,
-                    "message": "OD is not connected. Save your Developer and Customer keys first."})
+                    "message": "OD is not connected. Save your Developer and Customer keys first."}
+                return self._redirect("/setup")
             try:
                 # Trivial, cheap read: fetch one row from the small procedurecode table.
                 rows = search_patients(cfg.opendental, "a", limit=1)
                 msg = f"OD reachable. Returned {len(rows)} patient(s) matching 'a' (limit 1)."
-                return self._render_setup(test_result={"ok": True, "message": msg})
+                self.__class__._last_test = {"ok": True, "message": msg}
             except ODError as e:
-                return self._render_setup(test_result={"ok": False, "message": f"OD said: {e}"})
+                self.__class__._last_test = {"ok": False, "message": f"OD said: {e}"}
             except Exception as e:
-                return self._render_setup(test_result={"ok": False, "message": f"test failed: {e}"})
+                self.__class__._last_test = {"ok": False, "message": f"test failed: {e}"}
+            return self._redirect("/setup")
 
         def _patient_search(self, term: str):
             if not self._has_od():
