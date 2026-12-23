@@ -53,6 +53,16 @@ def _parse_form(body: bytes) -> dict:
     return out
 
 
+def _normalize_lab_type(raw) -> str | None:
+    """Coerce a form value into 'internal' / 'external' / None.
+
+    Anything else (unset, empty, unknown) becomes None so the column stays
+    blank in the table and is not filtered on.
+    """
+    v = (raw or "").strip().lower()
+    return v if v in ("internal", "external") else None
+
+
 def _monday(d: dt.date) -> dt.date:
     return d - dt.timedelta(days=d.weekday())
 
@@ -266,6 +276,13 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                         category = (q.get("category", [""])[0] or "").lower() or None
                         if category not in templates.CATEGORY_STYLE or category == "_default":
                             category = None
+                        lab_type = (q.get("lab", [""])[0] or "").lower() or None
+                        if lab_type not in ("internal", "external"):
+                            lab_type = None
+                        patient_q = (q.get("q", [""])[0] or "").strip() or None
+                        due_range = (q.get("due", [""])[0] or "").lower() or None
+                        if due_range == "any":
+                            due_range = None
                         self._render_list(
                             flash=q.get("flash", [None])[0],
                             status=status if status in STATUSES else None,
@@ -273,6 +290,9 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                             sort=sort,
                             direction=direction,
                             category=category,
+                            lab_type=lab_type,
+                            patient_search=patient_q,
+                            due_range=due_range,
                         ); return
                     if view == "month":
                         start = q.get("start", [None])[0]
@@ -430,17 +450,22 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                                                   setup_needed=self._setup_needed()))
 
         def _render_list(self, flash=None, status=None, overdue=False,
-                         sort="due", direction="asc", category=None):
+                         sort="due", direction="asc", category=None,
+                         lab_type=None, patient_search=None, due_range=None):
             with conn_lock:
                 cases = store.list_cases(
                     conn, status=status, overdue=overdue,
                     sort=sort, direction=direction, category=category,
+                    lab_type=lab_type, patient_search=patient_search,
+                    due_range=due_range,
                 )
             active = "overdue" if overdue else (status or "all")
             self._send_html(templates.list_view(
                 cases, flash=flash, active_filter=active,
                 setup_needed=self._setup_needed(),
                 sort=sort, direction=direction, active_category=category,
+                active_lab=lab_type, patient_search=patient_search or "",
+                active_due=due_range,
             ))
 
         def _render_detail(self, cid, flash=None):
@@ -502,6 +527,7 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                     material=form.get("material") or None,
                     material_detail=material_detail,
                     category_key=category_key,
+                    lab_type=_normalize_lab_type(form.get("lab_type")),
                     shade=form.get("shade") or None,
                     due_date=form.get("due_date") or None,
                     status=status,
@@ -563,6 +589,7 @@ def _handler_cls(cfg: Config, conn, conn_lock):
                 material=(form.get("material") or "").strip() or None,
                 material_detail=(form.get("material_detail") or "").strip() or None,
                 category_key=category.key if category else None,
+                lab_type=_normalize_lab_type(form.get("lab_type")),
                 shade=(form.get("shade") or "").strip() or None,
                 due_date=(form.get("due_date") or "").strip() or None,
                 notes=(form.get("notes") or "").strip() or None,

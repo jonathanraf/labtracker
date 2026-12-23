@@ -83,6 +83,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("source",          "ALTER TABLE cases ADD COLUMN source TEXT DEFAULT 'manual'"),
         ("material_detail", "ALTER TABLE cases ADD COLUMN material_detail TEXT"),
         ("category_key",    "ALTER TABLE cases ADD COLUMN category_key TEXT"),
+        ("lab_type",        "ALTER TABLE cases ADD COLUMN lab_type TEXT"),
     ):
         if name not in cols:
             conn.execute(ddl)
@@ -161,6 +162,7 @@ def create_case(
     source: str = "manual",
     material_detail: str | None = None,
     category_key: str | None = None,
+    lab_type: str | None = None,
     user_num: int | None = None,
     user_name: str | None = None,
 ) -> int:
@@ -173,14 +175,14 @@ def create_case(
             INSERT INTO cases (pat_num, patient_name, chart_num, tooth_or_arch,
                                procedure_code, procedure_desc, proc_num,
                                restoration, material, material_detail, category_key,
-                               shade, due_date, status,
+                               lab_type, shade, due_date, status,
                                created_at, created_by, notes, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (pat_num, patient_name, chart_num, tooth_or_arch,
              procedure_code, procedure_desc, proc_num,
              restoration, material, material_detail, category_key,
-             shade, due_date, status,
+             lab_type, shade, due_date, status,
              now, user_name or by_ws, notes, source),
         )
         case_id = int(cur.lastrowid)
@@ -214,7 +216,7 @@ def delete_case(conn: sqlite3.Connection, case_id: int) -> None:
 EDITABLE_FIELDS = (
     "tooth_or_arch", "procedure_code", "procedure_desc",
     "restoration", "material", "material_detail", "category_key",
-    "shade", "due_date", "notes", "status",
+    "lab_type", "shade", "due_date", "notes", "status",
 )
 
 
@@ -427,10 +429,14 @@ _SORT_FIELDS = {
     "due":      ("due_date",            "due_date IS NULL"),
     "patient":  ("patient_name",        "patient_name IS NULL OR patient_name = ''"),
     "category": ("category_key",        "category_key IS NULL OR category_key = ''"),
+    "lab":      ("lab_type",            "lab_type IS NULL OR lab_type = ''"),
     # Status in workflow order (Impression=0 ... Delivered=last), not alphabetical.
     # Generates a CASE expression from STATUSES.
     "status":   ("_status_idx",         "status IS NULL"),
 }
+
+
+_DUE_RANGES = {"any", "today", "this_week", "next_7", "overdue"}
 
 
 def list_cases(
@@ -442,6 +448,9 @@ def list_cases(
     sort: str = "due",
     direction: str = "asc",
     category: str | None = None,
+    lab_type: str | None = None,
+    patient_search: str | None = None,
+    due_range: str | None = None,
 ) -> list[sqlite3.Row]:
     """Filtered + sorted list for the list page.
 
@@ -469,6 +478,35 @@ def list_cases(
     if category:
         where.append("category_key = ?")
         args.append(category)
+    if lab_type in ("internal", "external"):
+        where.append("lab_type = ?")
+        args.append(lab_type)
+    if patient_search:
+        q = str(patient_search).strip()
+        if q:
+            where.append("(patient_name LIKE ? OR chart_num LIKE ?)")
+            pat = f"%{q}%"
+            args.append(pat)
+            args.append(pat)
+    if due_range in _DUE_RANGES and due_range != "any":
+        today = today_iso or dt.date.today().isoformat()
+        if due_range == "today":
+            where.append("due_date = ?")
+            args.append(today)
+        elif due_range == "this_week":
+            # Monday → Sunday containing today.
+            d = dt.date.fromisoformat(today)
+            monday = d - dt.timedelta(days=d.weekday())
+            sunday = monday + dt.timedelta(days=6)
+            where.append("due_date >= ? AND due_date <= ?")
+            args.append(monday.isoformat()); args.append(sunday.isoformat())
+        elif due_range == "next_7":
+            end = (dt.date.fromisoformat(today) + dt.timedelta(days=7)).isoformat()
+            where.append("due_date >= ? AND due_date <= ?")
+            args.append(today); args.append(end)
+        elif due_range == "overdue":
+            where.append("status != 'Delivered' AND due_date IS NOT NULL AND due_date < ?")
+            args.append(today)
 
     if sort not in _SORT_FIELDS:
         sort = "due"

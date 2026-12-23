@@ -77,6 +77,18 @@ def _cat_style(case):
     return CATEGORY_STYLE.get(key or "_default", CATEGORY_STYLE["_default"])
 
 
+def _lab_cell(case):
+    try:
+        lab = case["lab_type"]
+    except (KeyError, IndexError):
+        lab = None
+    if lab in ("internal", "external"):
+        s = LAB_STYLE[lab]
+        return (f'<span class="lab-chip" style="background:{s["bg"]};color:{s["ink"]};'
+                f'border:1px solid {s["br"]}">{s["label"]}</span>')
+    return '<span style="color:#999">—</span>'
+
+
 def _e(s):
     return html.escape(str(s if s is not None else ""))
 
@@ -177,6 +189,13 @@ a:hover{text-decoration:underline}
 .list-tbl th.th-sort a{color:#666}
 .list-tbl th.th-sort a:hover{color:#111}
 .list-tbl th.th-sort-on a{color:#111;font-weight:600}
+.list-tbl tr.filter-row td{padding:6px 10px;background:#FAFAFA;border-top:0.5px solid #ECECEC;border-bottom:0.5px solid #ECECEC}
+.list-tbl tr.filter-row select,.list-tbl tr.filter-row input{font:inherit;font-size:12px;padding:4px 8px;border:1px solid #D8D8D8;border-radius:6px;background:#fff;color:#222;width:100%;max-width:170px}
+.list-tbl tr.filter-row input.col-search{max-width:220px}
+.list-tbl tr.filter-row .btn-link{font-size:12px;color:#444;text-decoration:none;padding:4px 8px;border-radius:6px}
+.list-tbl tr.filter-row .btn-link:hover{background:#ECECEC;color:#111}
+.lab-chip{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;letter-spacing:.02em}
+.lab-chip.lab-empty{color:#AAA;border:1px dashed #DDD;background:transparent;font-weight:400}
 .list-tbl td{padding:10px 10px;vertical-align:middle;border-top:0.5px solid transparent;border-bottom:0.5px solid transparent}
 .list-tbl tr.row td{border-top-color:inherit;border-bottom-color:inherit}
 .list-tbl tr.row td:first-child{border-left:0.5px solid transparent;border-radius:8px 0 0 8px;padding-left:12px}
@@ -494,8 +513,15 @@ def month_view(first_day, grid, today, setup_needed=False):
     return layout("Calendar", body, "cal", setup_needed=setup_needed)
 
 
+LAB_STYLE = {
+    "internal": {"bg": "#EEF4FF", "br": "#B8CAEB", "ink": "#1E3A77", "label": "Internal"},
+    "external": {"bg": "#FFF4E6", "br": "#F0C98A", "ink": "#7A4A0C", "label": "External"},
+}
+
+
 def list_view(cases, flash=None, setup_needed=False, active_filter="all",
-              sort="due", direction="asc", active_category=None):
+              sort="due", direction="asc", active_category=None,
+              active_lab=None, patient_search="", active_due=None):
     today_iso = dt.date.today().isoformat()
     rows = []
     for c in cases:
@@ -540,11 +566,22 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all",
         last_style = f"border-right-color:{style['br']}"
         late_cls = " row-late" if late else ""
         cid = int(c["case_id"])
+        try:
+            lab = c["lab_type"]
+        except (KeyError, IndexError):
+            lab = None
+        if lab in LAB_STYLE:
+            ls = LAB_STYLE[lab]
+            lab_chip = (f'<span class="lab-chip" style="background:{ls["bg"]};'
+                        f'color:{ls["ink"]};border:1px solid {ls["br"]}">{ls["label"]}</span>')
+        else:
+            lab_chip = '<span class="lab-chip lab-empty">—</span>'
         rows.append(
             f'<tr class="row{late_cls}" data-href="/cases/{cid}" '
             f'onclick="location.href=this.dataset.href" '
             f'style="cursor:pointer;{row_style}">'
-            f'<td style="{first_style}"><div style="font-weight:500">'
+            f'<td style="{first_style}">{lab_chip}</td>'
+            f'<td><div style="font-weight:500">'
             f'{_e(c["patient_name"])}{cat_tag}{src_html}{sent_html}</div>'
             f'<div style="font-size:11px;opacity:.7">Chart {_e(c["chart_num"] or "—")}</div></td>'
             f'<td>{_e(c["tooth_or_arch"])}{code_html} · {_e(rest)}{mat_html}{_e(shade)}</td>'
@@ -556,75 +593,39 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all",
         )
     flash_html = f'<div class="flash ok">{_e(flash)}</div>' if flash else ""
 
-    # Build a URL preserving the current status/overdue selection plus the given
-    # overrides. Pass None to drop a param from the URL (e.g. to clear a filter).
-    _SENTINEL = object()
-    def _url(*, status=_SENTINEL, overdue=_SENTINEL, category=_SENTINEL,
-             sort=_SENTINEL, direction=_SENTINEL):
-        params = []
-        params.append(("view", "list"))
-        # status/overdue: keep current unless overridden
-        cur_status = status if status is not _SENTINEL else (
-            active_filter if active_filter in STATUSES else None)
-        cur_overdue = overdue if overdue is not _SENTINEL else (active_filter == "overdue")
-        if cur_overdue:
-            params.append(("filter", "overdue"))
-        elif cur_status:
-            params.append(("status", cur_status))
-        cur_cat = category if category is not _SENTINEL else active_category
-        if cur_cat:
-            params.append(("category", cur_cat))
-        cur_sort = sort if sort is not _SENTINEL else _sort
-        if cur_sort and cur_sort != "due":
-            params.append(("sort", cur_sort))
-        cur_dir = direction if direction is not _SENTINEL else _dir
-        if cur_dir == "desc":
-            params.append(("dir", "desc"))
-        return "/calendar?" + urllib.parse.urlencode(params)
-
-    _sort = sort if sort in ("due", "patient", "category", "status") else "due"
+    _sort = sort if sort in ("due", "patient", "category", "status", "lab") else "due"
     _dir = "desc" if str(direction).lower() == "desc" else "asc"
 
-    # Status-filter chip row. "All" = any open (!= Delivered); each status = exact match;
-    # "Overdue" = open and due_date < today. Clicking preserves category/sort.
-    filter_items = [("all", "All", _url(status=None, overdue=False))]
-    for s in STATUSES:
-        if s == "Delivered":
-            continue
-        filter_items.append((s, s, _url(status=s, overdue=False)))
-    filter_items.append(("overdue", "Overdue", _url(status=None, overdue=True)))
-    filter_items.append(("Delivered", "Delivered", _url(status="Delivered", overdue=False)))
-    chips = []
-    for key, label, href in filter_items:
-        on = " on" if active_filter == key else ""
-        dot_color = STATUS_COLOR.get(key, "#E24B4A" if key == "overdue" else "#878787")
-        dot = "" if key == "all" else (
-            f'<span style="display:inline-block;width:8px;height:8px;border-radius:50%;'
-            f'background:{dot_color};margin-right:6px;vertical-align:1px"></span>'
-        )
-        chips.append(f'<a class="fchip{on}" href="{href}">{dot}{_e(label)}</a>')
-    filter_bar = f'<div class="filter-bar">{"".join(chips)}</div>'
+    # Build the current filter state, so a header-sort click can carry it. Any
+    # filter stays blank unless it's set now; the filter row inside the table
+    # is a GET form, so the rest is handled by the browser.
+    _current = {
+        "view": "list",
+    }
+    if active_filter in STATUSES:
+        _current["status"] = active_filter
+    elif active_filter == "overdue":
+        # Overdue is also a Due-range option, which is where we now expose it.
+        _current["due"] = "overdue"
+    if active_category:
+        _current["category"] = active_category
+    if active_lab:
+        _current["lab"] = active_lab
+    if patient_search:
+        _current["q"] = patient_search
+    if active_due and active_due != "overdue":
+        # 'overdue' is already covered above; other ranges live under ?due=
+        _current["due"] = active_due
 
-    # Category chip row. "All types" clears the category filter; each chip restricts
-    # the list to one procedure category. Chip is tinted with the category's own color.
-    cat_chips = [
-        f'<a class="fchip{"" if active_category else " on"}" '
-        f'href="{_url(category=None)}">All types</a>'
-    ]
-    for ckey in ("crowns", "bridges", "dentures", "partials",
-                 "occlusal_guards", "stents", "retainers"):
-        st = CATEGORY_STYLE[ckey]
-        on = " on" if active_category == ckey else ""
-        swatch = (f'<span style="display:inline-block;width:10px;height:10px;'
-                  f'border-radius:3px;background:{st["bg"]};border:1px solid {st["br"]};'
-                  f'margin-right:6px;vertical-align:-1px"></span>')
-        cat_chips.append(
-            f'<a class="fchip{on}" href="{_url(category=ckey)}">{swatch}{_e(st["label"])}</a>'
-        )
-    category_bar = f'<div class="filter-bar">{"".join(cat_chips)}</div>'
+    def _sort_url(key, next_dir):
+        p = dict(_current)
+        if key != "due":
+            p["sort"] = key
+        if next_dir == "desc":
+            p["dir"] = "desc"
+        return "/calendar?" + urllib.parse.urlencode(p)
 
     def _th(label, key):
-        # Clicking the active column toggles direction; another column resets to asc.
         if _sort == key:
             next_dir = "asc" if _dir == "desc" else "desc"
             arrow = " ▾" if _dir == "desc" else " ▴"
@@ -633,16 +634,75 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all",
             next_dir = "asc"
             arrow = ""
             on_cls = ""
-        href = _url(sort=key, direction=next_dir)
+        href = _sort_url(key, next_dir)
         return (f'<th class="th-sort{on_cls}"><a href="{href}" '
                 f'style="color:inherit;text-decoration:none">{_e(label)}{arrow}</a></th>')
 
-    title_parts = [
-        {"all": "Open cases", "overdue": "Overdue", "Delivered": "Delivered"}.get(
-            active_filter, f"{active_filter} cases"),
-    ]
+    # Per-column filter row: one GET form for the table. Hidden inputs keep the
+    # active sort. Each <select> submits on change; the patient text box submits
+    # on Enter. A "Clear" link at the right drops every filter.
+    def _opt(value, label, selected):
+        sel = ' selected' if selected else ''
+        return f'<option value="{_e(value)}"{sel}>{_e(label)}</option>'
+    # Lab filter
+    lab_opts = [_opt("", "Any", not active_lab),
+                _opt("internal", "Internal", active_lab == "internal"),
+                _opt("external", "External", active_lab == "external")]
+    # Category filter
+    cat_opts = [_opt("", "Any", not active_category)]
+    for ckey in ("crowns", "bridges", "dentures", "partials",
+                 "occlusal_guards", "stents", "retainers"):
+        cat_opts.append(_opt(ckey, CATEGORY_STYLE[ckey]["label"],
+                             active_category == ckey))
+    # Status filter — 'Any' means every open status; 'Overdue' is in Due.
+    status_opts = [_opt("", "Any open", active_filter in ("all", "overdue"))]
+    for s in STATUSES:
+        status_opts.append(_opt(s, s, active_filter == s))
+    # Due filter
+    _active_due_eff = active_due or ("overdue" if active_filter == "overdue" else "")
+    due_opts = [_opt("", "Any", not _active_due_eff),
+                _opt("today", "Today", _active_due_eff == "today"),
+                _opt("this_week", "This week", _active_due_eff == "this_week"),
+                _opt("next_7", "Next 7 days", _active_due_eff == "next_7"),
+                _opt("overdue", "Overdue", _active_due_eff == "overdue")]
+
+    hidden = [('<input type="hidden" name="view" value="list">')]
+    if _sort != "due":
+        hidden.append(f'<input type="hidden" name="sort" value="{_e(_sort)}">')
+    if _dir == "desc":
+        hidden.append(f'<input type="hidden" name="dir" value="desc">')
+    hidden_html = "".join(hidden)
+
+    filter_row = (
+        f'<tr class="filter-row">'
+        f'<td><select name="lab" onchange="this.form.submit()">{"".join(lab_opts)}</select></td>'
+        f'<td><input type="text" name="q" value="{_e(patient_search)}" '
+        f'placeholder="Patient / chart…" class="col-search"></td>'
+        f'<td><select name="category" onchange="this.form.submit()">{"".join(cat_opts)}</select></td>'
+        f'<td><select name="status" onchange="this.form.submit()">{"".join(status_opts)}</select></td>'
+        f'<td><select name="due" onchange="this.form.submit()">{"".join(due_opts)}</select></td>'
+        f'<td style="text-align:right">'
+        f'<a class="btn-link" href="/calendar?view=list">Clear</a></td>'
+        f'</tr>'
+    )
+
+    title_parts = ["Cases"]
+    if active_lab:
+        title_parts.append(f"· {LAB_STYLE[active_lab]['label']} lab")
     if active_category:
         title_parts.append(f"· {CATEGORY_STYLE[active_category]['label']}s")
+    if active_filter in STATUSES:
+        title_parts.append(f"· {active_filter}")
+    if _active_due_eff == "overdue":
+        title_parts.append("· Overdue")
+    elif _active_due_eff == "today":
+        title_parts.append("· Due today")
+    elif _active_due_eff == "this_week":
+        title_parts.append("· Due this week")
+    elif _active_due_eff == "next_7":
+        title_parts.append("· Next 7 days")
+    if patient_search:
+        title_parts.append(f"· matching \u201c{patient_search}\u201d")
     title = " ".join(title_parts)
 
     body = f"""
@@ -661,12 +721,16 @@ def list_view(cases, flash=None, setup_needed=False, active_filter="all",
       </div>
     </div>
   </div>
-  {filter_bar}
-  {category_bar}
-  <table class="list-tbl">
-    <thead><tr>{_th("Patient","patient")}{_th("Case","category")}{_th("Status","status")}{_th("Due","due")}<th></th></tr></thead>
-    <tbody>{''.join(rows) or '<tr><td colspan=5 class="empty">No cases match. <a href="/calendar?view=list">Clear filters</a>.</td></tr>'}</tbody>
-  </table>
+  <form method="get" action="/calendar" class="list-filter-form">
+    {hidden_html}
+    <table class="list-tbl">
+      <thead>
+        <tr>{_th("Lab","lab")}{_th("Patient","patient")}{_th("Case","category")}{_th("Status","status")}{_th("Due","due")}<th></th></tr>
+        {filter_row}
+      </thead>
+      <tbody>{''.join(rows) or '<tr><td colspan=6 class="empty">No cases match. <a href="/calendar?view=list">Clear filters</a>.</td></tr>'}</tbody>
+    </table>
+  </form>
 </div>
 """
     return layout("Open cases", body, "list", setup_needed=setup_needed)
@@ -966,12 +1030,21 @@ def new_case_form(error=None, form=None, has_od=False, setup_needed=False):
     </div>
 
     <div class="field">
+      <label class="label">Lab <span class="hint">internal in-house mill, external 3rd-party lab</span></label>
+      <div class="opts" style="grid-template-columns:repeat(3,1fr)">
+        <label class="opt"><input type="radio" name="lab_type" value=""{(" checked" if (form.get("lab_type") or "") == "" else "")}><span>Unset</span></label>
+        <label class="opt"><input type="radio" name="lab_type" value="internal"{(" checked" if form.get("lab_type") == "internal" else "")}><span>Internal</span></label>
+        <label class="opt"><input type="radio" name="lab_type" value="external"{(" checked" if form.get("lab_type") == "external" else "")}><span>External</span></label>
+      </div>
+    </div>
+
+    <div class="field">
       <label class="label">Notes</label>
       <textarea class="ta" name="notes">{_e(form.get('notes',''))}</textarea>
     </div>
 
     <div class="foot">
-      <a class="btn sec" href="/calendar">Cancel</a>
+      <a class="btn sec" href="javascript:history.back()" onclick="history.back();return false">Cancel</a>
       <button class="btn" type="submit">Save case</button>
     </div>
   </form>
@@ -1047,9 +1120,10 @@ def case_detail(case, events, next_status, flash=None, setup_needed=False):
         <div style="font-size:12px;opacity:.8">Chart {_e(case["chart_num"] or "—")} · PatNum {int(case["pat_num"])} · Case #{int(case["case_id"]):04d}</div>
       </div>
     </div>
-    <div style="display:flex;gap:6px">{edit_btn}{del_btn}<a class="btn sec" href="/calendar">Back</a></div>
+    <div style="display:flex;gap:6px">{edit_btn}{del_btn}<a class="btn sec" href="/calendar?view=list" onclick="history.back();return false">Back</a></div>
   </div>
   <div class="specs">
+    <div class="sk">Lab</div><div>{_lab_cell(case)}</div>
     <div class="sk">Tooth</div><div>{_e(case["tooth_or_arch"])}</div>
     <div class="sk">Procedure</div><div>{_proc_cell(case)}</div>
     <div class="sk">Restoration</div><div>{_e(rest)}</div>
@@ -1217,6 +1291,15 @@ def edit_case_form(case, error=None, form=None, setup_needed=False):
         <input class="in" type="date" name="due_date" value="{_e(v('due_date'))}"></div>
       <div><label class="label">Status <span class="hint">move forward or back</span></label>
         <div class="opts" style="grid-template-columns:repeat(auto-fit, minmax(110px, 1fr))">{statuses}</div></div>
+    </div>
+
+    <div class="field">
+      <label class="label">Lab <span class="hint">internal in-house mill, external 3rd-party lab</span></label>
+      <div class="opts" style="grid-template-columns:repeat(3,1fr)">
+        <label class="opt"><input type="radio" name="lab_type" value=""{(" checked" if (v('lab_type') or '') == '' else "")}><span>Unset</span></label>
+        <label class="opt"><input type="radio" name="lab_type" value="internal"{(" checked" if v('lab_type') == 'internal' else "")}><span>Internal</span></label>
+        <label class="opt"><input type="radio" name="lab_type" value="external"{(" checked" if v('lab_type') == 'external' else "")}><span>External</span></label>
+      </div>
     </div>
 
     <div class="field">
